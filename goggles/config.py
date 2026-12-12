@@ -137,14 +137,16 @@ class PrettyConfig(dict):
     def to_json(
         self, file_path: str, *, indent: int = 2, allow_nan: bool = True
     ) -> None:
-        """Save configuration to a JSON file.
+        """Serialize configuration before opening the destination JSON file.
+
+        With strict serialization, a non-finite float raises `ValueError`
+        and leaves any existing destination file intact.
 
         Args:
             file_path: Destination JSON file path.
             indent: JSON indentation level.
             allow_nan: Allow the non-standard NaN, Infinity, and -Infinity
-                tokens. When False, non-finite floats raise ValueError
-                before the destination is opened.
+                tokens. Set to False for strict JSON.
 
         """
         contents = json.dumps(dict(self), indent=indent, allow_nan=allow_nan)
