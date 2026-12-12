@@ -254,8 +254,8 @@ class WandBHandler:
         wandb_init_kwargs: Mapping[str, Any] | None = None,
         name: str = "wandb",
         *,
-        console_scopes: Sequence[str] | None = None,
-        system_metrics_scopes: Sequence[str] | None = None,
+        console_scopes: Sequence[str] = (),
+        system_metrics_scopes: Sequence[str] = (),
     ) -> None:
         """Initialize the W&B handler.
 
@@ -292,8 +292,8 @@ class WandBHandler:
         Raises:
             ValueError: If `reinit` is not a valid option, or if
                 `wandb_init_kwargs` contains invalid or handler-owned keys.
-            TypeError: If `tags` is a `str` or contains non-string items,
-                or either scope list is a bare string.
+            TypeError: If tags or monitoring scopes are supplied as a bare
+                string or contain non-string items.
         """
         self.name = name
         self._logger = logging.getLogger(self.name)
@@ -339,12 +339,20 @@ class WandBHandler:
         self._wandb_init_kwargs = self._validate_wandb_init_kwargs(
             wandb_init_kwargs
         )
-        if isinstance(console_scopes, str) or isinstance(
-            system_metrics_scopes, str
+        for argument, scopes in (
+            ("console_scopes", console_scopes),
+            ("system_metrics_scopes", system_metrics_scopes),
         ):
-            raise TypeError("Monitoring scopes must be sequences of names.")
-        self._console_scopes = tuple(console_scopes or ())
-        self._system_metrics_scopes = tuple(system_metrics_scopes or ())
+            if isinstance(scopes, str):
+                raise TypeError(f"{argument} must be a sequence of strings.")
+            for item in scopes:
+                if not isinstance(item, str):
+                    raise TypeError(
+                        f"{argument} must contain only strings; "
+                        f"got {type(item).__name__}."
+                    )
+        self._console_scopes = tuple(console_scopes)
+        self._system_metrics_scopes = tuple(system_metrics_scopes)
         self._runs: dict[str, Run] = {}
         self._wandb_run: Run | None = None
         self._current_scope: str | None = None
@@ -816,8 +824,8 @@ class WandBHandler:
             group=data.get("group"),
             tags=data.get("tags"),
             wandb_init_kwargs=data.get("wandb_init_kwargs"),
-            console_scopes=data.get("console_scopes"),
-            system_metrics_scopes=data.get("system_metrics_scopes"),
+            console_scopes=data.get("console_scopes", ()),
+            system_metrics_scopes=data.get("system_metrics_scopes", ()),
         )
 
     def _stage(

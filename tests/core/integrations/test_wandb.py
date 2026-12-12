@@ -8,8 +8,10 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -65,7 +67,7 @@ def _capture_logger_messages(
 
 
 @pytest.fixture
-def mock_wandb(monkeypatch):
+def mock_wandb(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     mock = MagicMock()
     mock.Settings = _real_wandb.Settings
     mock.init.__signature__ = inspect.signature(_real_wandb.init)
@@ -138,7 +140,7 @@ def test_handle_unsupported_kind_warns(mock_wandb):
     )
 
 
-def test_get_or_create_run_creates_new(mock_wandb):
+def test_get_or_create_run_creates_new(mock_wandb: MagicMock) -> None:
     h = WandBHandler(project="proj", entity="ent", run_name="base")
     run = h._get_or_create_run("scope1", extra_config={})
     mock_wandb.init.assert_called_once_with(
@@ -231,7 +233,9 @@ def test_tags_must_be_sequence_of_strings(mock_wandb):
         WandBHandler(project="proj", tags=[1, 2])  # pyright: ignore[reportArgumentType]
 
 
-def test_wandb_init_kwargs_forwarded_on_first_event(mock_wandb):
+def test_wandb_init_kwargs_forwarded_on_first_event(
+    mock_wandb: MagicMock,
+) -> None:
     init_kwargs = {
         "save_code": True,
         "settings": {
@@ -275,7 +279,9 @@ def test_wandb_init_kwargs_reserved_key_raises(mock_wandb):
         WandBHandler(wandb_init_kwargs={"tags": ["x"]})
 
 
-def test_wandb_init_kwargs_roundtrip_serialization(mock_wandb):
+def test_wandb_init_kwargs_roundtrip_serialization(
+    mock_wandb: MagicMock,
+) -> None:
     init_kwargs = {"save_code": True, "settings": {"code_dir": "."}}
     h = WandBHandler(project="proj", wandb_init_kwargs=init_kwargs)
 
@@ -301,7 +307,7 @@ def test_wandb_init_kwargs_roundtrip_serialization(mock_wandb):
     )
 
 
-def test_scope_monitoring_settings_cross_process(mock_wandb):
+def test_scope_monitoring_settings_cross_process(mock_wandb: MagicMock) -> None:
     socket_dir = tempfile.gettempdir() if os.name == "nt" else "/tmp"
     socket_path = os.path.join(
         socket_dir, f"gg-wandb-{uuid.uuid4().hex[:8]}.sock"
@@ -374,7 +380,9 @@ gg.finish()
     )
 
 
-def test_scope_monitoring_preserves_other_settings(mock_wandb):
+def test_scope_monitoring_preserves_other_settings(
+    mock_wandb: MagicMock,
+) -> None:
     settings = _real_wandb.Settings(
         code_dir=".", console="off", x_disable_stats=True
     )
@@ -400,7 +408,9 @@ def test_scope_monitoring_preserves_other_settings(mock_wandb):
     )
 
 
-def test_legacy_handler_spec_defaults_to_no_monitoring(mock_wandb):
+def test_legacy_handler_spec_defaults_to_no_monitoring(
+    mock_wandb: MagicMock,
+) -> None:
     handler = WandBHandler.from_dict({"data": {"project": "proj"}})
 
     handler.handle(make_event(payload={"loss": 0.5}))
@@ -409,6 +419,27 @@ def test_legacy_handler_spec_defaults_to_no_monitoring(mock_wandb):
         "console": "off",
         "x_disable_stats": True,
     }, "Legacy handler specs should disable both monitoring options"
+
+
+@pytest.mark.parametrize(
+    "argument", ["console_scopes", "system_metrics_scopes"]
+)
+@pytest.mark.parametrize(
+    ("scopes", "message"),
+    [
+        ("summary", "must be a sequence of strings"),
+        (["summary", 42], "must contain only strings"),
+    ],
+)
+def test_monitoring_scopes_must_be_sequences_of_strings(
+    argument: str, scopes: Sequence[object], message: str
+) -> None:
+    invalid_scopes = cast(Sequence[str], scopes)
+    with pytest.raises(TypeError, match=f"{argument} {message}"):
+        if argument == "console_scopes":
+            WandBHandler(console_scopes=invalid_scopes)
+        else:
+            WandBHandler(system_metrics_scopes=invalid_scopes)
 
 
 def test_default_handler_name(mock_wandb):
