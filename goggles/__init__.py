@@ -61,6 +61,7 @@ from . import filters
 from ._core.decorators import timeit as _timeit
 from ._core.decorators import trace_on_error as _trace_on_error
 from ._core.integrations import ConsoleHandler, LocalStorageHandler
+from ._core.integrations.storage import load_arrays, save_arrays
 from .config import PrettyConfig, load_configuration, save_configuration
 from .shutdown import GracefulShutdown
 from .types import (
@@ -1440,8 +1441,10 @@ __all__ = [
     "finish_scope",
     "freeze",
     "get_logger",
+    "load_arrays",
     "load_configuration",
     "register_handler",
+    "save_arrays",
     "save_configuration",
     "timeit",
     "trace_on_error",

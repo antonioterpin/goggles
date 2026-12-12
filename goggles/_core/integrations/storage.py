@@ -1,13 +1,17 @@
-"""JSONL integration for Goggles logging framework."""
+"""Local event and array storage for Goggles."""
 
 import json
 import logging
 import threading
+from collections.abc import Mapping
 from pathlib import Path
-from typing import ClassVar, TypeAlias, cast
+from tempfile import NamedTemporaryFile
+from typing import Any, ClassVar, TypeAlias, cast
 from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
+from ruamel.yaml import YAML
 from typing_extensions import Self
 
 from goggles.media import (
@@ -78,6 +82,7 @@ class LocalStorageHandler:
         """
         self.name = name
         self._base_path = Path(path)
+        self._log_file = self._base_path / "log.jsonl"
         self._step_guard = StepGuard()
 
     def open(self) -> None:
@@ -85,7 +90,6 @@ class LocalStorageHandler:
         self._lock = threading.Lock()
 
         # Create directory structure
-        self._log_file = self._base_path / "log.jsonl"
         self._images_dir = self._base_path / "images"
         self._videos_dir = self._base_path / "videos"
         self._artifacts_dir = self._base_path / "artifacts"
@@ -181,6 +185,59 @@ class LocalStorageHandler:
             logging.getLogger(self.name).exception(
                 "Failed to write JSONL event"
             )
+
+    def read_events(self) -> list[Event]:
+        """Read stored events in delivery order without opening the handler.
+
+        Returns:
+            Events with file references as media payloads, or an empty list
+            if the recording has no event log.
+
+        """
+        try:
+            stream = self._log_file.open(encoding="utf-8")
+        except FileNotFoundError:
+            return []
+        with stream:
+            return [Event.from_dict(json.loads(line)) for line in stream]
+
+    def read_artifact(self, name: str) -> Any:
+        """Load the last recorded artifact with the given name.
+
+        Args:
+            name: Exact artifact name recorded by the logger.
+
+        Returns:
+            Decoded JSON or YAML data, or raw text for TXT and CSV.
+
+        Raises:
+            FileNotFoundError: If the artifact or its file is missing.
+            ValueError: If the path escapes the recording directory or the
+                recorded format is unsupported.
+
+        """
+        for event in reversed(self.read_events()):
+            extra = event.extra or {}
+            if event.kind != "artifact" or extra.get("name") != name:
+                continue
+            root = self._base_path.resolve()
+            path = (root / event.payload).resolve()
+            if not path.is_relative_to(root):
+                raise ValueError(f"Artifact path is outside {root}: {path}")
+
+            format_ = extra.get("format", "txt")
+            contents = path.read_text()
+            if format_ == "json":
+                return json.loads(contents)
+            if format_ == "yaml":
+                return YAML(typ="safe", pure=True).load(contents)
+            if format_ in {"txt", "csv"}:
+                return contents
+            raise ValueError(f"Unsupported artifact format: {format_!r}")
+
+        raise FileNotFoundError(
+            f"No recorded artifact {name!r} in {self._base_path}"
+        )
 
     def to_dict(self) -> dict:
         """Serialize handler configuration to a dictionary.
@@ -481,3 +538,66 @@ class LocalStorageHandler:
         path = media_dir / Path(f"{media_name}.{ext}")
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
+
+
+def save_arrays(path: str | Path, arrays: Mapping[str, np.ndarray]) -> None:
+    """Atomically write named numeric arrays as a compressed NPZ archive.
+
+    Args:
+        path: Exact destination path. Its parent directory must exist.
+        arrays: Arrays keyed by name, including boolean arrays.
+
+    Raises:
+        ValueError: If a name contains a null character or a value is not
+            a NumPy array with a boolean, integer, float, or complex dtype.
+
+    """
+    destination = Path(path)
+    temporary = NamedTemporaryFile(dir=destination.parent, delete=False)
+    temporary_path = Path(temporary.name)
+    try:
+        with temporary, ZipFile(temporary, "w", ZIP_DEFLATED) as archive:
+            for name, array in arrays.items():
+                if "\0" in name:
+                    raise ValueError(f"Invalid array name: {name!r}")
+                if (
+                    not isinstance(array, np.ndarray)
+                    or array.dtype.kind not in "buifc"
+                ):
+                    raise ValueError(f"Expected a numeric array for {name!r}")
+                # Write NPY members directly to allow names such as "file"
+                # and "allow_pickle", which can be NumPy writer parameters.
+                with archive.open(
+                    f"{name}.npy", "w", force_zip64=True
+                ) as entry:
+                    np.save(entry, array, allow_pickle=False)
+        temporary_path.replace(destination)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def load_arrays(path: str | Path) -> dict[str, np.ndarray]:
+    """Load named numeric arrays from a NumPy NPZ archive without pickle.
+
+    Args:
+        path: Path to the archive.
+
+    Returns:
+        Arrays keyed by their original names.
+
+    Raises:
+        ValueError: If a member is not a uniquely named numeric NPY array.
+
+    """
+    arrays: dict[str, np.ndarray] = {}
+    with ZipFile(path) as archive:
+        for member in archive.infolist():
+            name = member.filename.removesuffix(".npy")
+            if name == member.filename or name in arrays:
+                raise ValueError(f"Invalid NPZ member: {member.filename!r}")
+            with archive.open(member) as entry:
+                array = np.lib.format.read_array(entry, allow_pickle=False)
+            if array.dtype.kind not in "buifc":
+                raise ValueError(f"Expected a numeric array for {name!r}")
+            arrays[name] = array
+    return arrays
