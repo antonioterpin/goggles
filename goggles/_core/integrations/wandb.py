@@ -778,7 +778,7 @@ class WandBHandler:
         self._current_scope = None
 
     def to_dict(self) -> dict:
-        """Serialize the handler for attachment.
+        """Serialize the handler and its monitoring scope lists for attachment.
 
         Returns:
             The dictionary representation of the handler.
@@ -805,7 +805,8 @@ class WandBHandler:
         """De-serialize the handler from its dictionary representation.
 
         Payloads serialized before the handler carried a name rebuild
-        with the class default.
+        with the class default. Missing monitoring scope lists disable
+        console capture and system metrics for every scope.
 
         Args:
             serialized: The dictionary representation of the handler.
@@ -881,7 +882,7 @@ class WandBHandler:
         pending["step"] = None
 
     def _get_or_create_run(self, scope: str, extra_config: dict) -> Run:
-        """Get or create a W&B run for the given scope.
+        """Get or create a W&B run with the scope's monitoring settings.
 
         Args:
             scope: The scope for which to get or create the W&B run.
