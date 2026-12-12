@@ -377,7 +377,14 @@ for step in range(steps):
 
 ### W&B online vs offline
 
-The W&B upload runs on a background thread that W&B's own SDK manages; Goggles' producer thread only calls `wandb.log({...})`, which enqueues locally and returns quickly. Online vs offline mode therefore **does not change the hot-path latency** your training loop sees — only *where the data ends up* changes.
+With asynchronous logging, producers submit events to Goggles. The host
+dispatch thread forwards events to W&B, and a separate host worker initializes
+and finishes runs. W&B manages its own upload work in online mode.
+
+Call `gg.finish_scope(scope)` when the scope's sole producer has stopped
+logging to it. Goggles processes its earlier events before finishing the W&B
+run. Waiting for global `gg.finish()` follows the
+[host shutdown policy](docs/guides/transport.md#closing-wb-scopes).
 
 When to set `WANDB_MODE=offline`:
 - **Airgapped or flaky-network hosts** (shared clusters, HPC compute nodes without outbound Internet access).

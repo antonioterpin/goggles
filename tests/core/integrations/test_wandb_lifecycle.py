@@ -1,3 +1,5 @@
+"""Verify W&B lifecycle ordering and shutdown on local transports."""
+
 from __future__ import annotations
 
 import json
@@ -19,7 +21,10 @@ _WAIT = 10
 
 
 class _Run:
+    """Record W&B writes and gate finalization for ordering tests."""
+
     def __init__(self) -> None:
+        """Initialize the row recorder and the finish gate."""
         self.rows: Queue[tuple[int | None, dict[str, Any]]] = Queue()
         self.finish_entered = threading.Event()
         self.allow_finish = threading.Event()
@@ -27,10 +32,17 @@ class _Run:
         self.finishes = 0
 
     def log(self, values: dict[str, Any], step: int | None = None) -> None:
+        """Record a history row and detect writes after finalization starts.
+
+        Args:
+            values: W&B history payload.
+            step: Explicit history step, when supplied.
+        """
         assert not self.finish_entered.is_set(), "Writes must precede finish"
         self.rows.put((step, dict(values)))
 
     def finish(self) -> None:
+        """Signal worker entry and wait for the test to release finish."""
         self.finish_thread = threading.current_thread()
         self.finishes += 1
         self.finish_entered.set()
@@ -38,7 +50,10 @@ class _Run:
 
 
 class _SDK:
+    """Supply fake W&B runs with independently gated lifecycle operations."""
+
     def __init__(self) -> None:
+        """Create an active run and a second run with gated init."""
         self.active = _Run()
         self.pending = _Run()
         self.allow_init = threading.Event()
@@ -48,6 +63,17 @@ class _SDK:
         self.active.allow_finish.set()
 
     def init(self, **kwargs: Any) -> _Run:
+        """Return a fake run, gating init for the pending scope.
+
+        Args:
+            **kwargs: SDK init options containing the run scope.
+
+        Returns:
+            Fake run for the requested scope.
+
+        Raises:
+            RuntimeError: If the test injects an initialization failure.
+        """
         scope = kwargs["config"]["scope"]
         self.calls.append((scope, threading.current_thread()))
         if scope == "train.active":
@@ -59,21 +85,44 @@ class _SDK:
         return self.pending
 
     def release(self) -> None:
+        """Unblock init and finish so cleanup can drain the worker."""
         self.allow_init.set()
         self.pending.allow_finish.set()
 
 
 class _ObserveClosure:
+    """Signal when dispatch has applied a scope closure."""
+
     def __init__(self, close_scope: Callable[[str], None]) -> None:
+        """Capture the host closure callback.
+
+        Args:
+            close_scope: Host operation to wrap.
+        """
         self.close_scope = close_scope
         self.processed = threading.Event()
 
     def __call__(self, scope: str) -> None:
+        """Apply closure and release the test waiting for it.
+
+        Args:
+            scope: Exact W&B scope to close.
+        """
         self.close_scope(scope)
         self.processed.set()
 
 
 def _metric(scope: str, value: int, step: int | None = None) -> gg.Event:
+    """Build a scoped metric event with a distinct test payload.
+
+    Args:
+        scope: Event routing scope.
+        value: Metric identifier and value.
+        step: Explicit step or None for automatic stepping.
+
+    Returns:
+        Metric event ready for transport.
+    """
     return gg.Event(
         kind="metric",
         scope=scope,
@@ -86,6 +135,14 @@ def _metric(scope: str, value: int, step: int | None = None) -> gg.Event:
 
 @pytest.fixture
 def sdk(monkeypatch: pytest.MonkeyPatch) -> _SDK:
+    """Install a controllable W&B init operation for the test.
+
+    Args:
+        monkeypatch: Fixture that restores the real SDK after the test.
+
+    Returns:
+        Fake SDK holding the run recorders and lifecycle gates.
+    """
     sdk = _SDK()
     monkeypatch.setattr(wandb_module.wandb, "init", sdk.init)
     return sdk
@@ -98,6 +155,7 @@ def test_scope_close_during_init_preserves_fifo_and_other_runs(
     sdk: _SDK,
     socket_client: bool,
 ) -> None:
+    """Flush an early close in FIFO order while another run keeps logging."""
     socket = str(tmp_path / "host.sock")
     host = LocalTransport(socket)
     producer = LocalTransport(socket) if socket_client else host
@@ -167,6 +225,7 @@ def test_scope_close_during_init_preserves_fifo_and_other_runs(
 
 
 def test_host_sync_orders_after_scope_close(tmp_path: Path, sdk: _SDK) -> None:
+    """Order synchronous host writes with queued events and closure."""
     host = LocalTransport(str(tmp_path / "host.sock"))
     try:
         host.attach([WandBHandler().to_dict()], ["train"])
@@ -190,6 +249,7 @@ def test_host_sync_orders_after_scope_close(tmp_path: Path, sdk: _SDK) -> None:
 def test_shutdown_replays_initializing_detached_handler(
     tmp_path: Path, sdk: _SDK, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Wait for a detached handler to replay and finish during shutdown."""
     host = LocalTransport(str(tmp_path / "host.sock"))
     drained = threading.Event()
     close_bus = host._bus.shutdown
@@ -227,20 +287,34 @@ def test_shutdown_replays_initializing_detached_handler(
 
 
 class _ObserveShutdown:
+    """Signal when host shutdown has drained ingress."""
+
     def __init__(
         self,
         shutdown: Callable[[float | None], None],
         drained: threading.Event,
     ) -> None:
+        """Capture the bus shutdown callback and its entry signal.
+
+        Args:
+            shutdown: Bus operation to wrap.
+            drained: Signal that transport has reached bus shutdown.
+        """
         self.shutdown = shutdown
         self.drained = drained
 
     def __call__(self, timeout: float | None = None) -> None:
+        """Signal that ingress is drained and invoke bus shutdown.
+
+        Args:
+            timeout: Shutdown timeout forwarded to the bus.
+        """
         self.drained.set()
         self.shutdown(timeout)
 
 
 def test_hosted_reinit_is_validated() -> None:
+    """Reject hosted reinit modes that can reuse another run."""
     with pytest.raises(ValueError, match="Hosted W&B requires"):
         gg.attach(WandBHandler(reinit="return_previous"))
 
@@ -248,6 +322,7 @@ def test_hosted_reinit_is_validated() -> None:
 def test_failed_init_does_not_retry_or_block_other_scopes(
     tmp_path: Path, sdk: _SDK, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Report init failure and continue initializing other scopes."""
     host = LocalTransport(str(tmp_path / "host.sock"))
     sdk.fail_init = True
     try:
@@ -276,6 +351,7 @@ def test_failed_init_does_not_retry_or_block_other_scopes(
 def test_bounded_shutdown_allows_late_wandb_cleanup(
     tmp_path: Path, sdk: _SDK
 ) -> None:
+    """Finish replay and stop the worker after a bounded shutdown returns."""
     host = LocalTransport(str(tmp_path / "host.sock"))
     try:
         host.attach([WandBHandler().to_dict()], ["train"])

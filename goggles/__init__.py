@@ -936,10 +936,24 @@ class EventBus:
     def _enable_wandb_lifecycle(
         self, dispatch: Callable[[Callable[[], None]], None]
     ) -> None:
+        """Install shared W&B lifecycle state for a hosted bus.
+
+        Args:
+            dispatch: Callback scheduler for the host drain thread.
+        """
         if _WandBLifecycleImpl is not None:
             self._wandb_lifecycle = _WandBLifecycleImpl(dispatch)
 
     def _finish_scope(self, scope: str) -> None:
+        """Record exact-scope W&B closure and request run handoffs.
+
+        The drain thread records the closure even when no handler has opened a
+        run. The bus lock protects the handler snapshot and is released before
+        a handler flushes the run.
+
+        Args:
+            scope: Exact scope to close for the lifetime of the host.
+        """
         lifecycle = self._wandb_lifecycle
         if lifecycle is None or scope in lifecycle.closed_scopes:
             return
@@ -951,18 +965,16 @@ class EventBus:
                 handler._finish_scope(lifecycle, scope)
 
     def shutdown(self, timeout: float | None = None) -> None:
-        """Close every attached handler and clear scope state.
+        """Close attached handlers and retire pending W&B work.
 
-        Every ``handler.close()`` is launched in its own daemon thread
-        so slow handlers run concurrently. Each thread is then joined
-        with ``timeout`` seconds; clean exits log a debug confirmation
-        and timeouts log a warning.
+        Each handler closes in its own daemon thread. Hosted W&B close
+        threads can replay pending events and submit finalization. The host
+        also joins the lifecycle worker after joining the close threads.
 
         Args:
-            timeout: Per-handler close budget in seconds. ``None`` waits
-                indefinitely. On timeout the close thread is abandoned —
-                Python cannot safely interrupt blocking I/O — and the
-                handler may continue running in the background.
+            timeout: Seconds to wait per close thread and for the W&B worker.
+                None waits indefinitely. On timeout a thread can continue
+                in the background.
         """
         with self._lock:
             handlers_to_close = list(self.handlers.values())
@@ -1064,6 +1076,9 @@ class EventBus:
 
     def detach(self, handler_name: str, scope: str) -> None:
         """Detach a handler from the given scope.
+
+        Removing the last route closes the handler. Managed W&B handlers
+        hand off finalization and leave pending initialization to replay.
 
         Args:
             handler_name: The name of the handler to detach.
@@ -1312,7 +1327,8 @@ def finish(timeout: float | None = None, *, wait_for_host: bool = True) -> None:
 
     Args:
         timeout: Optional bound in seconds applied to (a) draining queued
-            events into handlers and (b) each handler's ``close()`` call.
+            events into handlers, (b) each handler's ``close()`` call, and
+            (c) waiting for the hosted W&B lifecycle worker.
             If ``None``, falls back to the ``GOGGLES_SHUTDOWN_TIMEOUT``
             env var; an unset env var or a non-positive value means no
             deadline.

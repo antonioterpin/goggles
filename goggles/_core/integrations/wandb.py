@@ -208,13 +208,14 @@ def _flatten_logs(
 
 
 class _WandBLifecycle:
-    """Shared lifecycle queue and scope closures for one logging host.
-
-    Args:
-        dispatch: Queue a callback on the host's dispatch thread.
-    """
+    """Share one lifecycle worker and scope closure state across a host."""
 
     def __init__(self, dispatch: Callable[[Callable[[], None]], None]) -> None:
+        """Create host-wide lifecycle state and a queue with a lazy worker.
+
+        Args:
+            dispatch: Schedule a callback on the host drain thread.
+        """
         self.dispatch = dispatch
         self.closed_scopes: set[str] = set()
         self.retired: set[WandBHandler] = set()
@@ -224,6 +225,14 @@ class _WandBLifecycle:
         self._lock = threading.Lock()
 
     def _submit(self, job: Callable[[], None]) -> None:
+        """Enqueue lifecycle work, starting the worker on first use.
+
+        The lifecycle lock serializes worker startup and queue admission with
+        shutdown signaling. SDK calls run outside the lock.
+
+        Args:
+            job: Initialization or finalization operation for the worker.
+        """
         with self._lock:
             if self._thread is None:
                 self._thread = threading.Thread(
@@ -233,12 +242,25 @@ class _WandBLifecycle:
             self._jobs.put(job)
 
     def _begin_shutdown(self, handlers: set[WandBHandler]) -> None:
+        """Track which handlers can still submit finalization work.
+
+        An empty set allows the worker to stop after its queued jobs. Otherwise
+        the last handler to report closure queues the stop marker.
+
+        Args:
+            handlers: Managed handlers with close threads draining pending runs.
+        """
         with self._lock:
             self._closing = handlers
             if not handlers:
                 self._jobs.put(None)
 
     def _handler_closed(self, handler: WandBHandler) -> None:
+        """Queue the stop marker once all tracked handlers have handed off runs.
+
+        Args:
+            handler: Handler that has finished submitting lifecycle jobs.
+        """
         with self._lock:
             if self._closing is not None and handler in self._closing:
                 self._closing.remove(handler)
@@ -246,6 +268,11 @@ class _WandBLifecycle:
                     self._jobs.put(None)
 
     def _join(self, timeout: float | None) -> None:
+        """Wait for the worker and report an elapsed shutdown timeout.
+
+        Args:
+            timeout: Seconds to wait, or None to wait indefinitely.
+        """
         thread = self._thread
         if thread is not None:
             thread.join(timeout)
@@ -256,6 +283,7 @@ class _WandBLifecycle:
                 )
 
     def _work(self) -> None:
+        """Run lifecycle jobs in queue order until the stop marker arrives."""
         while (job := self._jobs.get()) is not None:
             job()
 
@@ -500,7 +528,10 @@ class WandBHandler:
         """Do nothing. Run is initialized on handle."""
 
     def handle(self, event: Any) -> None:
-        """Process a Goggles event and forward it to W&B.
+        """Handle an event directly or admit it to hosted W&B dispatch.
+
+        Standalone handling initializes runs inline. Hosted events for a
+        pending run are buffered until initialization completes.
 
         Args:
             event: The Goggles event to process.
@@ -511,14 +542,35 @@ class WandBHandler:
             self._handle_hosted(event, self._lifecycle)
 
     def _validate_hosted_reinit(self) -> None:
+        """Require hosted initialization to create an independent SDK run.
+
+        Raises:
+            ValueError: If the reinit mode is incompatible with hosting.
+        """
         if self._reinit != "create_new":
             raise ValueError('Hosted W&B requires reinit="create_new".')
 
     def _bind_lifecycle(self, lifecycle: _WandBLifecycle) -> None:
+        """Enable hosted dispatch with the validated host worker.
+
+        The configured reinit mode must permit independent SDK runs.
+
+        Args:
+            lifecycle: Shared lifecycle state for the logging host.
+        """
         self._validate_hosted_reinit()
         self._lifecycle = lifecycle
 
     def _handle_hosted(self, event: Event, lifecycle: _WandBLifecycle) -> None:
+        """Write to an active run or buffer the event until initialization.
+
+        The write lock covers run ownership, buffering, and writes. The first
+        event for a scope submits its initialization job without waiting.
+
+        Args:
+            event: Event received on host dispatch.
+            lifecycle: Shared worker and exact-scope closure state.
+        """
         scope = event.scope or self.GLOBAL_SCOPE
         with self._write_lock:
             if (
@@ -555,6 +607,21 @@ class WandBHandler:
         config: dict,
         future: Future[Run],
     ) -> None:
+        """Publish the worker's init result and schedule replay on dispatch.
+
+        The future carries the SDK failure or initialized run. The worker leaves
+        the event buffer and run table to the handler's writer.
+
+        Args:
+            lifecycle: Host worker and dispatch callback scheduler.
+            scope: Scope whose run is being initialized.
+            config: W&B configuration from the first event.
+            future: Destination for the init result or exception.
+
+        Raises:
+            RuntimeError: If the SDK returns no run. The worker captures
+                this error in the future for dispatch to report.
+        """
         try:
             run = self._init_run(scope, config)
             if run is None:
@@ -569,6 +636,17 @@ class WandBHandler:
     ) -> None:
         # During shutdown readiness may arrive after the drain has stopped.
         # Wait for the result before claiming replay under the write lock.
+        """Claim and replay a scope's buffered events in arrival order.
+
+        Wait for init outside the write lock. Dispatch or a close thread claims
+        the buffer under that lock, so only one writer can replay it. Report and
+        release failed init buffers. Hand off closing runs after replay.
+
+        Args:
+            lifecycle: Shared worker and exact-scope closure state.
+            scope: Scope whose init result is ready or pending.
+            future: Result of the scope's initialization job.
+        """
         error = future.exception()
         with self._write_lock:
             pending = self._initializing.pop(scope, None)
@@ -598,10 +676,27 @@ class WandBHandler:
                 lifecycle.retired.discard(self)
 
     def _finish_scope(self, lifecycle: _WandBLifecycle, scope: str) -> None:
+        """Hand off an active run for a scope already marked closed by the host.
+
+        The write lock serializes the final flush with replay and normal writes.
+        An initializing scope is handed off by replay once init completes.
+
+        Args:
+            lifecycle: Shared worker for run finalization.
+            scope: Exact scope to finalize.
+        """
         with self._write_lock:
             self._handoff(lifecycle, scope)
 
     def _retire(self, lifecycle: _WandBLifecycle) -> None:
+        """Stop accepting events and hand off active runs under the write lock.
+
+        Keep the handler registered for shutdown while init results still need
+        replay. This method leaves those results for dispatch or a close thread.
+
+        Args:
+            lifecycle: Shared worker and registry of retired handlers.
+        """
         with self._write_lock:
             self._retired = True
             for scope in list(self._runs):
@@ -610,6 +705,15 @@ class WandBHandler:
                 lifecycle.retired.discard(self)
 
     def _handoff(self, lifecycle: _WandBLifecycle, scope: str) -> None:
+        """Flush the final row and transfer the run to the worker.
+
+        The caller holds the write lock. Remove the run before submitting finish
+        so no writer can use it after the handoff, even if the flush fails.
+
+        Args:
+            lifecycle: Shared worker that receives the run.
+            scope: Scope whose active run should finish.
+        """
         run = self._runs.get(scope)
         if run is None:
             return
@@ -626,6 +730,12 @@ class WandBHandler:
 
     @staticmethod
     def _finish_run(scope: str, run: Run) -> None:
+        """Finalize a run on the worker after its writer has relinquished it.
+
+        Args:
+            scope: Scope to identify in failure messages.
+            run: SDK run owned by the lifecycle worker.
+        """
         try:
             run.finish()
         except Exception:
@@ -634,6 +744,13 @@ class WandBHandler:
             )
 
     def _write(self, event: Any) -> None:
+        """Apply step checks and forward an event through the W&B handlers.
+
+        Hosted callers hold the write lock and have already published the run.
+
+        Args:
+            event: Event from standalone handling, live dispatch, or replay.
+        """
         scope = getattr(event, "scope", None) or self.GLOBAL_SCOPE
         kind = getattr(event, "kind", None) or "metric"
         step = getattr(event, "step", None)
@@ -956,7 +1073,11 @@ class WandBHandler:
             self._stage(run, scope, step, logs)
 
     def close(self) -> None:
-        """Flush scope data and finish standalone runs."""
+        """Flush scope data and finalize or hand off runs.
+
+        Standalone calls finish runs before returning. Hosted calls replay
+        pending events and submit finalization to the host worker.
+        """
         lifecycle = self._lifecycle
         if lifecycle is not None:
             try:
@@ -978,6 +1099,14 @@ class WandBHandler:
         self._current_scope = None
 
     def _close_hosted(self, lifecycle: _WandBLifecycle) -> None:
+        """Retire the handler and claim any replay left after dispatch stops.
+
+        The close thread waits for init results outside the write lock. Run
+        finalization stays on the shared worker, which host shutdown joins.
+
+        Args:
+            lifecycle: Shared worker and retirement state for the host.
+        """
         self._retire(lifecycle)
         with self._write_lock:
             pending = list(self._initializing.items())
@@ -1107,6 +1236,15 @@ class WandBHandler:
         return run
 
     def _init_run(self, scope: str, extra_config: dict) -> Run:
+        """Create an SDK run with the scope's configuration and monitoring.
+
+        Args:
+            scope: Scope used for the run name and monitoring settings.
+            extra_config: Per-event configuration merged into the run config.
+
+        Returns:
+            Initialized SDK run.
+        """
         name = (
             self._base_run_name
             if scope == self.GLOBAL_SCOPE and self._base_run_name

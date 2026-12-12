@@ -618,11 +618,24 @@ class LocalTransport:
             _log.warning("Unknown frame kind %d", kind)
 
     def _schedule_wandb_ready(self, callback: Callable[[], None]) -> None:
+        """Queue init readiness while the host accepts work.
+
+        The state lock orders admission against shutdown. Handler close threads
+        can claim init results directly once readiness callbacks are declined.
+
+        Args:
+            callback: Replay operation for the host drain thread.
+        """
         with self._state_lock:
             if self._running:
                 self._drain_queue.put(callback)
 
     def _finish_scope_on_host(self, scope: str) -> None:
+        """Apply an ordered closure while the host is draining normally.
+
+        Args:
+            scope: Exact W&B scope to close.
+        """
         if not self._drain_aborted.is_set():
             self._bus._finish_scope(scope)
 
@@ -879,9 +892,10 @@ class LocalTransport:
     def emit_sync(self, event: Event) -> None:
         """Route an event and (host) block until the bus has seen it.
 
-        In host mode the event is ordered with queued events and controls.
-        In client mode this enqueues the event and then waits for the
-        send queue to drain (best-effort; there is no cross-process ack).
+        Host mode waits for dispatch in queue order, including admission
+        to any handler buffer. Calls from the drain thread dispatch inline.
+        Client mode performs a best-effort local send queue flush without a
+        cross-process acknowledgment.
 
         Args:
             event: Event to route.
@@ -910,6 +924,13 @@ class LocalTransport:
         )
 
     def _emit_sync_host(self, event: Event) -> None:
+        """Dispatch a synchronous host event in FIFO order.
+
+        Drain-thread calls dispatch inline to avoid waiting on themselves.
+
+        Args:
+            event: Event to dispatch before returning.
+        """
         if threading.current_thread() is self._drain_thread:
             # Reentrant logging already runs on the dispatch thread.
             self._bus.emit(event)
@@ -922,6 +943,12 @@ class LocalTransport:
         done.wait()
 
     def _dispatch_sync(self, event: Event, done: threading.Event) -> None:
+        """Dispatch a queued synchronous event and release its waiter.
+
+        Args:
+            event: Event to dispatch unless the drain was aborted.
+            done: Signal completed or discarded dispatch.
+        """
         try:
             if not self._drain_aborted.is_set():
                 self._bus.emit(event)
