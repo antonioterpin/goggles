@@ -54,14 +54,16 @@ class _SDK:
     """Supply fake W&B runs with independently gated lifecycle operations."""
 
     def __init__(self) -> None:
-        """Create an active run and a second run with gated init."""
+        """Create an active run and two runs with gated init."""
         self.active = _Run()
         self.pending = _Run()
+        self.other = _Run()
         self.allow_init = threading.Event()
         self.init_entered = threading.Event()
         self.calls: list[tuple[str, threading.Thread]] = []
         self.fail_init = False
         self.active.allow_finish.set()
+        self.other.allow_finish.set()
 
     def init(self, **kwargs: Any) -> _Run:
         """Return a fake run, gating init for the pending scope.
@@ -83,7 +85,7 @@ class _SDK:
         assert self.allow_init.wait(_WAIT), "Test must release W&B init"
         if self.fail_init:
             raise RuntimeError("injected init error")
-        return self.pending
+        return self.other if scope == "extra.pending" else self.pending
 
     def release(self) -> None:
         """Unblock init and finish so cleanup can drain the worker."""
@@ -407,3 +409,87 @@ def test_pending_wandb_events_snapshot_mutable_data(
     finally:
         sdk.release()
         host.shutdown()
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_wandb_pending_limit_is_shared_and_releases_capacity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sdk: _SDK,
+    limit: int,
+) -> None:
+    """Cap W&B across handlers while preserving active and local writes."""
+    monkeypatch.setenv("GOGGLES_MAX_PENDING_EVENTS", str(limit))
+    host = LocalTransport(str(tmp_path / "host.sock"))
+    storage = tmp_path / "storage"
+    try:
+        host._bus.attach([WandBHandler().to_dict()], ["train"])
+        host._bus.attach(
+            [gg.LocalStorageHandler(storage).to_dict()], ["train", "extra"]
+        )
+        host._bus.attach([WandBHandler(name="other").to_dict()], ["extra"])
+        host.emit_sync(_metric("train.active", 0))
+        assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m0": 0}), (
+            "An active W&B run must be ready before the buffer fills"
+        )
+        host.emit_sync(_metric("train.pending", 1))
+        assert sdk.init_entered.wait(_WAIT), (
+            "The first pending init must be gated"
+        )
+        host.emit_sync(_metric("train.pending", 2))
+        for value in range(3, 7):
+            host.emit_sync(_metric("extra.pending", value))
+        host.emit_sync(_metric("train.active", 7))
+        assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m7": 7}), (
+            "The W&B buffer cap must not affect writes to active runs"
+        )
+
+        drops = capsys.readouterr().err.splitlines()
+        expected = (
+            [
+                "Goggles W&B pending buffer full (limit=1); "
+                f"dropped {count} events"
+                for count in (1, 2, 4)
+            ]
+            if limit
+            else []
+        )
+        assert drops == expected, (
+            "W&B must report cumulative drops at powers of two only"
+        )
+        sdk.allow_init.set()
+        assert sdk.pending.rows.get(timeout=_WAIT) == (None, {"m1": 1}), (
+            "The event admitted before overload must still replay"
+        )
+        host.emit_sync(_metric("extra.pending", 8))
+    finally:
+        sdk.release()
+        host.shutdown()
+
+    delivered = [
+        sdk.other.rows.get_nowait() for _ in range(sdk.other.rows.qsize())
+    ]
+    pending = [
+        sdk.pending.rows.get_nowait() for _ in range(sdk.pending.rows.qsize())
+    ]
+    assert pending == ([] if limit else [(None, {"m2": 2})]), (
+        "Additional events for an initializing scope must use the same cap"
+    )
+    expected_values = [8] if limit else [3, 4, 5, 6, 8]
+    assert delivered == [
+        (None, {f"m{value}": value}) for value in expected_values
+    ], "Capacity must be shared across handlers and available after replay"
+    expected_summary = (
+        "Goggles W&B shutdown: dropped 5 events "
+        "due to the pending buffer limit\n"
+        if limit
+        else ""
+    )
+    assert capsys.readouterr().err == expected_summary, (
+        "W&B should summarize only actual buffer drops at shutdown"
+    )
+    recorded = (storage / "log.jsonl").read_text().splitlines()
+    assert [json.loads(line)["payload"] for line in recorded] == [
+        {f"m{value}": value} for value in range(9)
+    ], "The W&B cap must not drop events for other handlers"

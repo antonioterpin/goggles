@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
@@ -211,18 +212,56 @@ class _WandBLifecycle:
     def __init__(
         self,
         dispatch: Callable[[Callable[[], None]], None],
+        max_pending_events: int,
     ) -> None:
         """Set up shared W&B state with a worker started on first use.
 
         Args:
             dispatch: Schedule replay on the host drain thread.
+            max_pending_events: Shared W&B buffer limit, or zero for unlimited.
         """
         self.dispatch = dispatch
+        self._max_pending_events = max_pending_events
+        self._pending_events = 0
+        self._dropped_events = 0
         self._closed_scopes: set[str] = set()
         self._handlers: set[WandBHandler] = set()
         self._jobs: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
         self._thread: threading.Thread | None = None
         self._handlers_changed = threading.Condition()
+
+    def _reserve_pending(self) -> bool:
+        """Admit one pending event or report a cumulative overload drop.
+
+        Returns:
+            Whether the handler may buffer this event.
+        """
+        if not self._max_pending_events:
+            return True
+        with self._handlers_changed:
+            if self._pending_events < self._max_pending_events:
+                self._pending_events += 1
+                return True
+            self._dropped_events += 1
+            dropped = self._dropped_events
+        if dropped & (dropped - 1) == 0:
+            print(
+                f"Goggles W&B pending buffer full "
+                f"(limit={self._max_pending_events}); dropped {dropped} events",
+                file=sys.stderr,
+                flush=True,
+            )
+        return False
+
+    def _release_pending(self, count: int) -> None:
+        """Return capacity once a handler claims or discards buffered events.
+
+        Args:
+            count: Number of events removed from pending admission.
+        """
+        if self._max_pending_events:
+            with self._handlers_changed:
+                self._pending_events -= count
 
     def _register(self, handler: WandBHandler) -> None:
         """Track an attached handler until its close completes.
@@ -285,6 +324,13 @@ class _WandBLifecycle:
                 self._jobs.put(None)
         if thread is not None:
             thread.join()
+        if self._dropped_events:
+            print(
+                f"Goggles W&B shutdown: dropped {self._dropped_events} "
+                "events due to the pending buffer limit",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def _work(self) -> None:
         """Run lifecycle jobs in queue order until the stop marker arrives."""
@@ -516,18 +562,20 @@ class WandBHandler:
         self,
         dispatch: Callable[[Callable[[], None]], None],
         lifecycle: _WandBLifecycle | None,
+        max_pending_events: int,
     ) -> _WandBLifecycle:
         """Register a hosted handler, creating the integration on demand.
 
         Args:
             dispatch: Schedule replay on the host drain thread.
             lifecycle: Shared integration if a W&B handler already attached.
+            max_pending_events: Validated host overload limit, or zero.
 
         Returns:
             Shared integration bound to this handler.
         """
         if lifecycle is None:
-            lifecycle = _WandBLifecycle(dispatch)
+            lifecycle = _WandBLifecycle(dispatch, max_pending_events)
         lifecycle._register(self)
         self._lifecycle = lifecycle
         return lifecycle
@@ -543,6 +591,7 @@ class WandBHandler:
 
         Raises:
             RuntimeError: If the handler is not attached to a logging host.
+            Exception: If snapshotting or submitting the queued event fails.
         """
         lifecycle = self._lifecycle
         if lifecycle is None:
@@ -559,17 +608,25 @@ class WandBHandler:
             if run is not None:
                 self._write(run, event)
                 return
-            # Host events may still share mutable data with the caller.
-            event = deepcopy(event)
-            pending = self._initializing.get(scope)
-            if pending is None:
-                config = dict((event.extra or {}).get("config_wandb", {}))
-                future: Future[Run] = Future()
-                self._initializing[scope] = (future, [event])
-                lifecycle._submit(
-                    partial(self._initialize, lifecycle, scope, config, future)
-                )
+            if not lifecycle._reserve_pending():
                 return
+            try:
+                # Host events may still share mutable data with the caller.
+                event = deepcopy(event)
+                pending = self._initializing.get(scope)
+                if pending is None:
+                    config = dict((event.extra or {}).get("config_wandb", {}))
+                    future: Future[Run] = Future()
+                    lifecycle._submit(
+                        partial(
+                            self._initialize, lifecycle, scope, config, future
+                        )
+                    )
+                    self._initializing[scope] = (future, [event])
+                    return
+            except Exception:
+                lifecycle._release_pending(1)
+                raise
             events = pending[1]
             events.append(event)
             if len(events) >= 1024 and len(events) & (len(events) - 1) == 0:
@@ -632,6 +689,7 @@ class WandBHandler:
             if pending is None:
                 return
             _, events = pending
+            lifecycle._release_pending(len(events))
             if error is not None:
                 self._failed_scopes.add(scope)
                 logging.getLogger(__name__).error(

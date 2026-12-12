@@ -398,7 +398,9 @@ class LocalTransport:
         except Exception:
             _log.exception("Orphan-shm sweep raised; continuing")
 
-        self._bus._set_host_dispatch(self._schedule_host_callback)
+        self._bus._set_host_dispatch(
+            self._schedule_host_callback, self._max_pending_events
+        )
         self._drain_thread = threading.Thread(
             target=self._drain_loop,
             daemon=True,

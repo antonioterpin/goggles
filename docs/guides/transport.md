@@ -127,6 +127,14 @@ your largest payload and acceptable logging loss. Control operations
 accepted events. They can temporarily increase the queue beyond the limit.
 Synchronous host emission runs inline and does not enter the queue;
 synchronous client emission uses the same admission limit as async emission.
+
+The host applies the same limit separately to the total number of events
+buffered for W&B initialization across all handlers and scopes. Zero leaves
+those buffers unlimited. A full W&B buffer drops incoming events that would
+need to wait for initialization. Active W&B runs and other handlers continue
+to receive events. W&B reports its own cumulative drops on stderr at powers
+of two and at shutdown.
+
 A limit does not increase storage throughput or guarantee complete data.
 
 Once work completes, idle send, receive, and dispatch workers release their

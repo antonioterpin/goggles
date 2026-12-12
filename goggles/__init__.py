@@ -933,16 +933,21 @@ class EventBus:
         self._lock = threading.RLock()
         self._host_dispatch: Callable[[Callable[[], None]], None] | None = None
         self._wandb_lifecycle: _WandBLifecycle | None = None
+        self._max_pending_events = 0
 
     def _set_host_dispatch(
-        self, dispatch: Callable[[Callable[[], None]], None]
+        self,
+        dispatch: Callable[[Callable[[], None]], None],
+        max_pending_events: int,
     ) -> None:
         """Supply the host drain scheduler for handler readiness callbacks.
 
         Args:
             dispatch: Enqueue a callback on the host drain thread.
+            max_pending_events: Validated host overload limit, or zero.
         """
         self._host_dispatch = dispatch
+        self._max_pending_events = max_pending_events
 
     def _finish_scope(self, scope: str) -> None:
         """Delegate ordered scope closure to hosted W&B.
@@ -1060,7 +1065,7 @@ class EventBus:
             if dispatch is None:
                 raise ValueError("Attach W&B handlers with goggles.attach().")
             self._wandb_lifecycle = handler._bind_lifecycle(
-                dispatch, self._wandb_lifecycle
+                dispatch, self._wandb_lifecycle, self._max_pending_events
             )
 
     def detach(self, handler_name: str, scope: str) -> None:
