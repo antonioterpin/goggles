@@ -8,7 +8,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, ClassVar, TypeAlias, cast
 from uuid import uuid4
-from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 from ruamel.yaml import YAML
@@ -545,32 +544,25 @@ def save_arrays(path: str | Path, arrays: Mapping[str, np.ndarray]) -> None:
 
     Args:
         path: Exact destination path. Its parent directory must exist.
-        arrays: Arrays keyed by name, including boolean arrays.
+        arrays: Arrays keyed by name, including boolean arrays. Use names
+            without path separators, null characters, or a `.npy` suffix,
+            and avoid the reserved names `file` and `allow_pickle`.
 
     Raises:
-        ValueError: If a name contains a null character or a value is not
-            a NumPy array with a boolean, integer, float, or complex dtype.
+        ValueError: If a value is not a NumPy array with a boolean, integer,
+            float, or complex dtype.
 
     """
+    for name, array in arrays.items():
+        if not isinstance(array, np.ndarray) or array.dtype.kind not in "buifc":
+            raise ValueError(f"Expected a numeric array for {name!r}")
+
     destination = Path(path)
     temporary = NamedTemporaryFile(dir=destination.parent, delete=False)
     temporary_path = Path(temporary.name)
     try:
-        with temporary, ZipFile(temporary, "w", ZIP_DEFLATED) as archive:
-            for name, array in arrays.items():
-                if "\0" in name:
-                    raise ValueError(f"Invalid array name: {name!r}")
-                if (
-                    not isinstance(array, np.ndarray)
-                    or array.dtype.kind not in "buifc"
-                ):
-                    raise ValueError(f"Expected a numeric array for {name!r}")
-                # Write NPY members directly to allow names such as "file"
-                # and "allow_pickle", which can be NumPy writer parameters.
-                with archive.open(
-                    f"{name}.npy", "w", force_zip64=True
-                ) as entry:
-                    np.save(entry, array, allow_pickle=False)
+        with temporary:
+            np.savez_compressed(temporary, **cast(Mapping[str, Any], arrays))
         temporary_path.replace(destination)
     finally:
         temporary_path.unlink(missing_ok=True)
@@ -586,18 +578,15 @@ def load_arrays(path: str | Path) -> dict[str, np.ndarray]:
         Arrays keyed by their original names.
 
     Raises:
-        ValueError: If a member is not a uniquely named numeric NPY array.
+        ValueError: If the input is not an NPZ archive of numeric arrays.
 
     """
-    arrays: dict[str, np.ndarray] = {}
-    with ZipFile(path) as archive:
-        for member in archive.infolist():
-            name = member.filename.removesuffix(".npy")
-            if name == member.filename or name in arrays:
-                raise ValueError(f"Invalid NPZ member: {member.filename!r}")
-            with archive.open(member) as entry:
-                array = np.lib.format.read_array(entry, allow_pickle=False)
-            if array.dtype.kind not in "buifc":
-                raise ValueError(f"Expected a numeric array for {name!r}")
-            arrays[name] = array
+    archive = np.load(path, allow_pickle=False)
+    if isinstance(archive, np.ndarray):
+        raise ValueError(f"Expected an NPZ archive: {path}")
+    with archive:
+        arrays = dict(archive)
+    for name, array in arrays.items():
+        if not isinstance(array, np.ndarray) or array.dtype.kind not in "buifc":
+            raise ValueError(f"Expected a numeric array for {name!r}")
     return arrays

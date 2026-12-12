@@ -293,8 +293,10 @@ decoded, TXT and CSV return text, and missing artifacts raise
 `save_arrays()` atomically replaces the specified file with a compressed
 NumPy NPZ archive. The parent directory must exist. The helpers preserve
 array names, shapes, dtypes and values for boolean, integer, floating-point
-and complex arrays. `load_arrays()` returns a dictionary of arrays and reads
-existing numerical NPZ archives without enabling pickle.
+and complex arrays. Use names without path separators, null characters, or a
+`.npy` suffix, and avoid NumPy's reserved names `file` and `allow_pickle`.
+`load_arrays()` returns a dictionary of arrays and reads existing numerical
+NPZ archives without enabling pickle.
 
 ## 🧠 For Goggles power user
 
