@@ -11,6 +11,7 @@ External code should not import from this module. Instead, depend on:
 import inspect
 import logging
 import os
+from collections.abc import Callable
 from typing import Any, TypeGuard
 
 import numpy as np
@@ -768,14 +769,14 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
         async_mode: bool = GOGGLES_ASYNC,
         **extra: Any,
     ) -> None:
-        """Emit all key-value pairs in a dictionary as separate metrics.
+        """Emit scalar batches and media from a dictionary.
 
         Notes:
             * The `name` parameter serves as a base for the emitted metrics.
             * Each key in the `data` dictionary is appended to the base name
                 to form the full metric name (e.g., `name/key`).
             * Values in the dictionary are emitted according to their type:
-                - Scalars (int, float) are emitted as single metrics.
+                - Scalars (int, float) share a metric event.
                 - 1D arrays are emitted as multiple metrics with indexed names
                     (e.g., `name/key_0`, `name/key_1`, ...).
                 - 2D arrays are emitted as images.
@@ -784,6 +785,9 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
                     if the last dimension has 2 channels, they are emitted
                     as vector fields.
             * Unsupported types are logged as errors.
+
+        Handlers and JSONL storage receive one event per scalar batch.
+        With an automatic W&B step, a scalar batch advances the step once.
 
         Args:
             name: Base name for the metrics.
@@ -794,38 +798,50 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             **extra: Additional routing metadata.
 
         """
-        for topic, value in data.items():
-            topic_str = str(topic)
-            name_log = (
-                f"{name}{topic_str}"
-                if topic_str.startswith("/")
-                else f"{name}/{topic_str}"
-            )
+        kw = {"step": step, "time": time, "async_mode": async_mode, **extra}
+        metrics: dict[str, float] = {}
 
-            kw = {
-                "step": step,
-                "time": time,
-                "async_mode": async_mode,
-                **extra,
-            }
+        def add_scalar(metric_name: str, value: float) -> None:
+            nonlocal metrics
+            if metric_name in metrics:
+                # Keep both values when scalar and vector names collide.
+                batch, metrics = metrics, {}
+                self.push(batch, **kw)
+            metrics[metric_name] = value
 
-            if isinstance(value, (int, float, np.number)):
-                self.scalar(name_log, float(value), **kw)
-                continue
+        try:
+            for topic, value in data.items():
+                topic_str = str(topic)
+                name_log = (
+                    f"{name}{topic_str}"
+                    if topic_str.startswith("/")
+                    else f"{name}/{topic_str}"
+                )
 
-            if isinstance(value, np.ndarray) and self._emit_dict_ndarray(
-                name_log, value, kw
-            ):
-                continue
+                if isinstance(value, (int, float, np.number)):
+                    add_scalar(name_log, float(value))
+                    continue
 
-            self.error(
-                f"Unsupported type for dictionary logging: topic={topic}, "
-                f"type={type(value)}",
-                **kw,
-            )
+                if isinstance(value, np.ndarray) and self._emit_dict_ndarray(
+                    name_log, value, kw, add_scalar
+                ):
+                    continue
+
+                self.error(
+                    f"Unsupported type for dictionary logging: topic={topic}, "
+                    f"type={type(value)}",
+                    **kw,
+                )
+        finally:
+            if metrics:
+                self.push(metrics, **kw)
 
     def _emit_dict_ndarray(
-        self, name_log: str, value: np.ndarray, kw: dict[str, Any]
+        self,
+        name_log: str,
+        value: np.ndarray,
+        kw: dict[str, Any],
+        add_scalar: Callable[[str, float], None],
     ) -> bool:
         """Route a numpy value emitted by :meth:`dictionary` to the right API.
 
@@ -834,18 +850,19 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             value: Numpy array payload.
             kw: Pre-built kwargs (``step``, ``time``, ``async_mode``, extras)
                 forwarded to the target emit method.
+            add_scalar: Callback adding a scalar to the current batch.
 
         Returns:
-            ``True`` if a matching emit path was dispatched, ``False`` if
+            ``True`` if the value was recorded, ``False`` if
             the array shape is not supported (caller should surface an
             error).
         """
         if value.size == 1:
-            self.scalar(name_log, float(value.item()), **kw)
+            add_scalar(name_log, float(value.item()))
             return True
         if value.ndim == 1:
             for i, v in enumerate(value):
-                self.scalar(f"{name_log}_{i}", float(v), **kw)
+                add_scalar(f"{name_log}_{i}", float(v))
             return True
         if value.ndim == 2:
             self.image(value, name=name_log, **kw)

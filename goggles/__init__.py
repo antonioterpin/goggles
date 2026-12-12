@@ -686,14 +686,14 @@ class DataLogger(Protocol):
         async_mode: bool = GOGGLES_ASYNC,
         **extra: Any,
     ) -> None:
-        """Emit all key-value pairs in a dictionary as separate metrics.
+        """Emit scalar batches and media from a dictionary.
 
         Notes:
             * The `name` parameter serves as base name for the emitted metrics.
             * Each key in the `data` dictionary is appended to the base name to
             form the full metric name (e.g., `name/key`).
             * Values in the dictionary are emitted according to their type:
-                - Scalars (int, float) are emitted as single metrics.
+                - Scalars (int, float) share a metric event.
                 - 1D arrays are emitted as multiple metrics with indexed names
                     (e.g., `name/key_0`, `name/key_1`, ...).
                 - 2D arrays are emitted as images.
@@ -701,6 +701,9 @@ class DataLogger(Protocol):
                     1 or 3 channels, or as vector fields if the last dimension
                     has 2 channels.
              * Unsupported types are logged as errors.
+
+        Handlers and JSONL storage receive one event per scalar batch.
+        With an automatic W&B step, a scalar batch advances the step once.
 
         Args:
             name: Base name for the metrics.
