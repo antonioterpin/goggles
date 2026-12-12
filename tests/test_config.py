@@ -144,6 +144,47 @@ def test_yaml_and_json_roundtrip_via_prettyconfig_loaders(
     )
 
 
+@pytest.mark.parametrize(
+    ("value", "token"),
+    [
+        (float("nan"), "NaN"),
+        (float("inf"), "Infinity"),
+        (float("-inf"), "-Infinity"),
+    ],
+)
+def test_to_json_rejects_non_finite_values_in_strict_mode(
+    tmp_path: Path, value: float, token: str
+) -> None:
+    """Reject nested non-finite values and preserve the existing file."""
+    cfg = PrettyConfig({"values": [value]})
+    json_path = tmp_path / "cfg.json"
+
+    cfg.to_json(str(json_path))
+    expected = f'{{\n  "values": [\n    {token}\n  ]\n}}'
+    assert json_path.read_text(encoding="utf-8") == expected, (
+        f"Default JSON output should preserve the {token} token."
+    )
+
+    with pytest.raises(ValueError, match="Out of range float values"):
+        cfg.to_json(str(json_path), allow_nan=False)
+
+    assert json_path.read_text(encoding="utf-8") == expected, (
+        f"Rejecting {token} should preserve the existing JSON file."
+    )
+
+
+def test_to_json_writes_finite_values_in_strict_mode(tmp_path: Path) -> None:
+    """Write valid JSON with the requested indentation in strict mode."""
+    cfg = PrettyConfig({"value": 1.5})
+    json_path = tmp_path / "cfg.json"
+
+    cfg.to_json(str(json_path), indent=4, allow_nan=False)
+
+    assert json_path.read_text(encoding="utf-8") == '{\n    "value": 1.5\n}', (
+        "Strict JSON should preserve the finite value and four-space indent."
+    )
+
+
 def test_private_fields_cannot_be_overridden_by_from_config() -> None:
     """A declared `_`-prefixed field must not be settable from config."""
     with pytest.raises(ValueError) as exc_info:

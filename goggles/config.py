@@ -134,16 +134,22 @@ class PrettyConfig(dict):
         with open(file_path, "w", encoding="utf-8") as f:
             yaml.dump(dict(self), f)
 
-    def to_json(self, file_path: str, *, indent: int = 2) -> None:
+    def to_json(
+        self, file_path: str, *, indent: int = 2, allow_nan: bool = True
+    ) -> None:
         """Save configuration to a JSON file.
 
         Args:
             file_path: Destination JSON file path.
             indent: JSON indentation level.
+            allow_nan: Allow the non-standard NaN, Infinity, and -Infinity
+                tokens. When False, non-finite floats raise ValueError
+                before the destination is opened.
 
         """
+        contents = json.dumps(dict(self), indent=indent, allow_nan=allow_nan)
         with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(dict(self), f, indent=indent)
+            f.write(contents)
 
 
 def load_configuration(file_path: str) -> PrettyConfig:
