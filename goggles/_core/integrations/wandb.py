@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
+from functools import partial
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, ClassVar, Literal, TypeAlias, cast
 
 import numpy as np
@@ -14,7 +18,7 @@ import wandb
 from typing_extensions import Self
 
 from goggles.media import create_numpy_vector_field_visualization
-from goggles.types import Kind
+from goggles.types import Event, Kind
 
 from ._step_guard import StepGuard
 
@@ -203,6 +207,59 @@ def _flatten_logs(
     return flat
 
 
+class _WandBLifecycle:
+    """Shared lifecycle queue and scope closures for one logging host.
+
+    Args:
+        dispatch: Queue a callback on the host's dispatch thread.
+    """
+
+    def __init__(self, dispatch: Callable[[Callable[[], None]], None]) -> None:
+        self.dispatch = dispatch
+        self.closed_scopes: set[str] = set()
+        self.retired: set[WandBHandler] = set()
+        self._jobs: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
+        self._thread: threading.Thread | None = None
+        self._closing: set[WandBHandler] | None = None
+        self._lock = threading.Lock()
+
+    def _submit(self, job: Callable[[], None]) -> None:
+        with self._lock:
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._work, name="goggles-wandb", daemon=True
+                )
+                self._thread.start()
+            self._jobs.put(job)
+
+    def _begin_shutdown(self, handlers: set[WandBHandler]) -> None:
+        with self._lock:
+            self._closing = handlers
+            if not handlers:
+                self._jobs.put(None)
+
+    def _handler_closed(self, handler: WandBHandler) -> None:
+        with self._lock:
+            if self._closing is not None and handler in self._closing:
+                self._closing.remove(handler)
+                if not self._closing:
+                    self._jobs.put(None)
+
+    def _join(self, timeout: float | None) -> None:
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+            if thread.is_alive():
+                logging.getLogger(__name__).warning(
+                    "W&B lifecycle worker did not finish within %s seconds",
+                    timeout,
+                )
+
+    def _work(self) -> None:
+        while (job := self._jobs.get()) is not None:
+            job()
+
+
 class WandBHandler:
     """Forward Goggles events to W&B runs (supports concurrent scopes).
 
@@ -368,6 +425,11 @@ class WandBHandler:
         # ``step is None`` events bypass the buffer to preserve W&B's
         # auto-increment semantics.
         self._pending: dict[str, dict[str, Any]] = {}
+        self._lifecycle: _WandBLifecycle | None = None
+        self._initializing: dict[str, tuple[Future[Run], list[Event]]] = {}
+        self._failed_scopes: set[str] = set()
+        self._retired = False
+        self._write_lock = threading.Lock()
 
     @classmethod
     def _validate_wandb_init_kwargs(
@@ -443,6 +505,135 @@ class WandBHandler:
         Args:
             event: The Goggles event to process.
         """
+        if self._lifecycle is None:
+            self._write(event)
+        else:
+            self._handle_hosted(event, self._lifecycle)
+
+    def _validate_hosted_reinit(self) -> None:
+        if self._reinit != "create_new":
+            raise ValueError('Hosted W&B requires reinit="create_new".')
+
+    def _bind_lifecycle(self, lifecycle: _WandBLifecycle) -> None:
+        self._validate_hosted_reinit()
+        self._lifecycle = lifecycle
+
+    def _handle_hosted(self, event: Event, lifecycle: _WandBLifecycle) -> None:
+        scope = event.scope or self.GLOBAL_SCOPE
+        with self._write_lock:
+            if (
+                self._retired
+                or scope in self._failed_scopes
+                or scope in lifecycle.closed_scopes
+            ):
+                return
+            if scope in self._runs:
+                self._write(event)
+                return
+            pending = self._initializing.get(scope)
+            if pending is None:
+                config = dict((event.extra or {}).get("config_wandb", {}))
+                future: Future[Run] = Future()
+                self._initializing[scope] = (future, [event])
+                lifecycle._submit(
+                    partial(self._initialize, lifecycle, scope, config, future)
+                )
+                return
+            events = pending[1]
+            events.append(event)
+            if len(events) >= 1024 and len(events) & (len(events) - 1) == 0:
+                logging.getLogger(__name__).warning(
+                    "W&B scope %s has %d events awaiting initialization",
+                    scope,
+                    len(events),
+                )
+
+    def _initialize(
+        self,
+        lifecycle: _WandBLifecycle,
+        scope: str,
+        config: dict,
+        future: Future[Run],
+    ) -> None:
+        try:
+            run = self._init_run(scope, config)
+            if run is None:
+                raise RuntimeError("wandb.init() returned no run")
+            future.set_result(run)
+        except Exception as exc:
+            future.set_exception(exc)
+        lifecycle.dispatch(partial(self._replay, lifecycle, scope, future))
+
+    def _replay(
+        self, lifecycle: _WandBLifecycle, scope: str, future: Future[Run]
+    ) -> None:
+        # During shutdown readiness may arrive after the drain has stopped.
+        # Wait for the result before claiming replay under the write lock.
+        error = future.exception()
+        with self._write_lock:
+            pending = self._initializing.pop(scope, None)
+            if pending is None:
+                return
+            _, events = pending
+            if error is not None:
+                self._failed_scopes.add(scope)
+                logging.getLogger(__name__).error(
+                    "W&B init failed for scope %s; discarded %d events",
+                    scope,
+                    len(events),
+                    exc_info=error,
+                )
+            else:
+                self._runs[scope] = future.result()
+                for event in events:
+                    try:
+                        self._write(event)
+                    except Exception:
+                        logging.getLogger(__name__).exception(
+                            "W&B replay failed for scope %s", scope
+                        )
+                if self._retired or scope in lifecycle.closed_scopes:
+                    self._handoff(lifecycle, scope)
+            if self._retired and not self._initializing:
+                lifecycle.retired.discard(self)
+
+    def _finish_scope(self, lifecycle: _WandBLifecycle, scope: str) -> None:
+        with self._write_lock:
+            self._handoff(lifecycle, scope)
+
+    def _retire(self, lifecycle: _WandBLifecycle) -> None:
+        with self._write_lock:
+            self._retired = True
+            for scope in list(self._runs):
+                self._handoff(lifecycle, scope)
+            if not self._initializing:
+                lifecycle.retired.discard(self)
+
+    def _handoff(self, lifecycle: _WandBLifecycle, scope: str) -> None:
+        run = self._runs.get(scope)
+        if run is None:
+            return
+        try:
+            self._flush_pending(scope)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "W&B final flush failed for scope %s", scope
+            )
+        finally:
+            del self._runs[scope]
+            self._pending.pop(scope, None)
+            lifecycle._submit(partial(self._finish_run, scope, run))
+
+    @staticmethod
+    def _finish_run(scope: str, run: Run) -> None:
+        try:
+            run.finish()
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "W&B finish failed for scope %s", scope
+            )
+
+    def _write(self, event: Any) -> None:
         scope = getattr(event, "scope", None) or self.GLOBAL_SCOPE
         kind = getattr(event, "kind", None) or "metric"
         step = getattr(event, "step", None)
@@ -765,7 +956,14 @@ class WandBHandler:
             self._stage(run, scope, step, logs)
 
     def close(self) -> None:
-        """Finish all active W&B runs."""
+        """Flush scope data and finish standalone runs."""
+        lifecycle = self._lifecycle
+        if lifecycle is not None:
+            try:
+                self._close_hosted(lifecycle)
+            finally:
+                lifecycle._handler_closed(self)
+            return
         for scope in list(self._pending.keys()):
             self._flush_pending(scope)
         for run in list(self._runs.values()):
@@ -778,6 +976,13 @@ class WandBHandler:
         self._pending.clear()
         self._wandb_run = None
         self._current_scope = None
+
+    def _close_hosted(self, lifecycle: _WandBLifecycle) -> None:
+        self._retire(lifecycle)
+        with self._write_lock:
+            pending = list(self._initializing.items())
+        for scope, (future, _) in pending:
+            self._replay(lifecycle, scope, future)
 
     def to_dict(self) -> dict:
         """Serialize the handler and its monitoring scope lists for attachment.
@@ -897,6 +1102,11 @@ class WandBHandler:
         run = self._runs.get(scope)
         if run is not None:
             return run
+        run = self._init_run(scope, extra_config)
+        self._runs[scope] = run
+        return run
+
+    def _init_run(self, scope: str, extra_config: dict) -> Run:
         name = (
             self._base_run_name
             if scope == self.GLOBAL_SCOPE and self._base_run_name
@@ -913,7 +1123,7 @@ class WandBHandler:
         else:
             settings = {**(settings or {}), **monitoring}
 
-        run = wandb.init(
+        return wandb.init(
             project=self._project,
             entity=self._entity,
             name=name,
@@ -924,8 +1134,6 @@ class WandBHandler:
             settings=settings,
             **init_kwargs,
         )
-        self._runs[scope] = run
-        return run
 
     def _prepare_video_for_wandb(self, value: np.ndarray) -> np.ndarray:
         """Normalize video tensors to channels-first layout for W&B.

@@ -54,6 +54,7 @@ from typing import (
 from typing_extensions import Self
 
 if TYPE_CHECKING:
+    from goggles._core.integrations.wandb import _WandBLifecycle
     from goggles._core.transport import Transport
 
 from . import filters
@@ -930,6 +931,24 @@ class EventBus:
         self.handlers: dict[str, Handler] = {}
         self.scopes: dict[str, set[str]] = defaultdict(set)
         self._lock = threading.RLock()
+        self._wandb_lifecycle: _WandBLifecycle | None = None
+
+    def _enable_wandb_lifecycle(
+        self, dispatch: Callable[[Callable[[], None]], None]
+    ) -> None:
+        if _WandBLifecycleImpl is not None:
+            self._wandb_lifecycle = _WandBLifecycleImpl(dispatch)
+
+    def _finish_scope(self, scope: str) -> None:
+        lifecycle = self._wandb_lifecycle
+        if lifecycle is None or scope in lifecycle.closed_scopes:
+            return
+        lifecycle.closed_scopes.add(scope)
+        with self._lock:
+            handlers = list(self.handlers.values())
+        for handler in handlers:
+            if WandBHandler is not None and isinstance(handler, WandBHandler):
+                handler._finish_scope(lifecycle, scope)
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Close every attached handler and clear scope state.
@@ -947,8 +966,22 @@ class EventBus:
         """
         with self._lock:
             handlers_to_close = list(self.handlers.values())
+            lifecycle = self._wandb_lifecycle
+            if lifecycle is not None:
+                handlers_to_close.extend(lifecycle.retired.copy())
             self.handlers.clear()
             self.scopes.clear()
+
+        if lifecycle is not None:
+            lifecycle._begin_shutdown(
+                {
+                    handler
+                    for handler in handlers_to_close
+                    if WandBHandler is not None
+                    and isinstance(handler, WandBHandler)
+                    and handler._lifecycle is lifecycle
+                }
+            )
 
         threads: list[tuple[threading.Thread, Handler]] = []
         for handler in handlers_to_close:
@@ -973,6 +1006,8 @@ class EventBus:
                 )
             else:
                 log.debug("Handler '%s' close confirmed.", handler.name)
+        if lifecycle is not None:
+            lifecycle._join(timeout)
 
     @staticmethod
     def _close_handler_safely(handler: Handler) -> None:
@@ -1008,6 +1043,13 @@ class EventBus:
             with self._lock:
                 registered = self.handlers.get(handler.name)
                 if registered is None:
+                    lifecycle = self._wandb_lifecycle
+                    if (
+                        lifecycle is not None
+                        and WandBHandler is not None
+                        and isinstance(handler, WandBHandler)
+                    ):
+                        handler._bind_lifecycle(lifecycle)
                     self.handlers[handler.name] = handler
                 for scope in scopes:
                     if scope not in self.scopes:
@@ -1032,6 +1074,7 @@ class EventBus:
 
         """
         to_close: Handler | None = None
+        retiring = None
         with self._lock:
             if (
                 scope not in self.scopes
@@ -1046,6 +1089,17 @@ class EventBus:
                 del self.scopes[scope]
             if not any(handler_name in self.scopes[s] for s in self.scopes):
                 to_close = self.handlers.pop(handler_name, None)
+            lifecycle = self._wandb_lifecycle
+            if (
+                lifecycle is not None
+                and WandBHandler is not None
+                and isinstance(to_close, WandBHandler)
+            ):
+                lifecycle.retired.add(to_close)
+                retiring = to_close
+        if retiring is not None and lifecycle is not None:
+            retiring._retire(lifecycle)
+            return
         # Close outside the lock to avoid blocking emit/attach.
         if to_close is not None:
             try:
@@ -1125,11 +1179,15 @@ def get_bus() -> Transport:
 def attach(handler: Handler, scopes: list[str] | None = None) -> None:
     """Attach a handler to the global transport under the specified scopes.
 
+    Hosted W&B handlers require `reinit="create_new"`.
+
     Args:
         handler: The handler to attach.
         scopes: The scopes under which to attach.
 
     """
+    if WandBHandler is not None and isinstance(handler, WandBHandler):
+        handler._validate_hosted_reinit()
     if scopes is None:
         scopes = ["global"]
     bus = get_bus()
@@ -1227,6 +1285,20 @@ def detach(handler_name: str, scope: str) -> None:
     """
     bus = get_bus()
     bus.detach(handler_name, scope)
+
+
+def finish_scope(scope: str) -> None:
+    """Queue asynchronous closure of an exact W&B scope.
+
+    A single producer process must own the scope. Its threads must stop
+    producing events for the scope before calling this function. Previously
+    queued events are processed before closure. The scope stays closed to W&B
+    for the lifetime of the logging host.
+
+    Args:
+        scope: Exact scope to close.
+    """
+    get_bus().finish_scope(scope)
 
 
 def finish(timeout: float | None = None, *, wait_for_host: bool = True) -> None:
@@ -1346,8 +1418,10 @@ CRITICAL = logging.CRITICAL
 
 try:
     from ._core.integrations.wandb import WandBHandler
+    from ._core.integrations.wandb import _WandBLifecycle as _WandBLifecycleImpl
 except Exception:
     WandBHandler = None
+    _WandBLifecycleImpl = None
 
 __all__ = [
     "CRITICAL",
@@ -1376,6 +1450,7 @@ __all__ = [
     "detach",
     "filters",
     "finish",
+    "finish_scope",
     "freeze",
     "get_logger",
     "load_configuration",

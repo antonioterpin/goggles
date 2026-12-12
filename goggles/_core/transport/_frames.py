@@ -37,6 +37,7 @@ _MSG_LARGE = 2  # shared-memory side-channel; payload is pickled metadata
 _MSG_ATTACH = 3
 _MSG_DETACH = 4
 _MSG_BYE = 5
+_MSG_FINISH_SCOPE = 6
 
 _HEADER_FMT = "!BI"
 _HEADER_SIZE = struct.calcsize(_HEADER_FMT)

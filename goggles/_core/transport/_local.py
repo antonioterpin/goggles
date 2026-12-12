@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from multiprocessing import shared_memory
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +45,7 @@ from ._frames import (
     _MSG_ATTACH,
     _MSG_BYE,
     _MSG_DETACH,
+    _MSG_FINISH_SCOPE,
     _MSG_LARGE,
     _MSG_SMALL,
     _default_shm_threshold,
@@ -396,6 +398,7 @@ class LocalTransport:
         except Exception:
             _log.exception("Orphan-shm sweep raised; continuing")
 
+        self._bus._enable_wandb_lifecycle(self._schedule_wandb_ready)
         self._drain_thread = threading.Thread(
             target=self._drain_loop,
             daemon=True,
@@ -600,12 +603,28 @@ class LocalTransport:
             # thread closes the handler while events sent before it are
             # still queued, silently dropping them once dispatched.
             self._drain_queue.put(_DetachControl(handler_name, scope))
+        elif kind == _MSG_FINISH_SCOPE:
+            try:
+                scope = pickle.loads(body)
+            except Exception:
+                _log.exception("Failed to unpack FINISH_SCOPE frame")
+                return
+            self._drain_queue.put(partial(self._finish_scope_on_host, scope))
         elif kind == _MSG_BYE:
             # Client announced graceful disconnect; reader will hit EOF
             # after all queued frames have been consumed.
             return
         else:
             _log.warning("Unknown frame kind %d", kind)
+
+    def _schedule_wandb_ready(self, callback: Callable[[], None]) -> None:
+        with self._state_lock:
+            if self._running:
+                self._drain_queue.put(callback)
+
+    def _finish_scope_on_host(self, scope: str) -> None:
+        if not self._drain_aborted.is_set():
+            self._bus._finish_scope(scope)
 
     def _drain_loop(self) -> None:
         """Drain queued events and control ops in arrival order."""
@@ -614,6 +633,12 @@ class LocalTransport:
             if item is _SENTINEL:
                 return
             try:
+                if callable(item):
+                    try:
+                        item()
+                    except Exception:
+                        _log.exception("Host dispatch callback raised")
+                    continue
                 if self._drain_aborted.is_set():
                     # Bounded shutdown timed out: discard the remaining queue
                     # rather than dispatching it concurrently with close().
@@ -854,7 +879,7 @@ class LocalTransport:
     def emit_sync(self, event: Event) -> None:
         """Route an event and (host) block until the bus has seen it.
 
-        In host mode the event is dispatched inline on the caller thread.
+        In host mode the event is ordered with queued events and controls.
         In client mode this enqueues the event and then waits for the
         send queue to drain (best-effort; there is no cross-process ack).
 
@@ -862,10 +887,7 @@ class LocalTransport:
             event: Event to route.
         """
         if self._is_host:
-            try:
-                self._bus.emit(event)
-            except Exception:
-                _log.exception("Handler raised in emit_sync")
+            self._emit_sync_host(event)
             return
         if not self._running:
             return
@@ -886,6 +908,25 @@ class LocalTransport:
             "emit_sync: send queue did not drain within 5s; "
             "continuing without ack"
         )
+
+    def _emit_sync_host(self, event: Event) -> None:
+        if threading.current_thread() is self._drain_thread:
+            # Reentrant logging already runs on the dispatch thread.
+            self._bus.emit(event)
+            return
+        done = threading.Event()
+        with self._state_lock:
+            if not self._running:
+                return
+            self._drain_queue.put(partial(self._dispatch_sync, event, done))
+        done.wait()
+
+    def _dispatch_sync(self, event: Event, done: threading.Event) -> None:
+        try:
+            if not self._drain_aborted.is_set():
+                self._bus.emit(event)
+        finally:
+            done.set()
 
     def attach(self, handlers: list[dict], scopes: list[str]) -> None:
         """Attach handlers under the given scopes.
@@ -929,6 +970,24 @@ class LocalTransport:
         body = pickle.dumps((handler_name, scope), protocol=5)
         self._submit_client_frame(
             _SendItem(frame=self._frame(_MSG_DETACH, body)), control=True
+        )
+
+    def finish_scope(self, scope: str) -> None:
+        """Queue closure of a W&B scope in producer order.
+
+        Args:
+            scope: Exact scope to close.
+        """
+        if self._is_host:
+            with self._state_lock:
+                if self._running:
+                    self._drain_queue.put(
+                        partial(self._finish_scope_on_host, scope)
+                    )
+            return
+        body = pickle.dumps(scope, protocol=5)
+        self._submit_client_frame(
+            _SendItem(frame=self._frame(_MSG_FINISH_SCOPE, body)), control=True
         )
 
     def shutdown(self, timeout: float | None = None) -> None:

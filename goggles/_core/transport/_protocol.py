@@ -75,6 +75,14 @@ class Transport(Protocol):
         """
         ...
 
+    def finish_scope(self, scope: str) -> None:
+        """Queue closure of a W&B scope.
+
+        Args:
+            scope: Exact scope to close.
+        """
+        ...
+
     def shutdown(self, timeout: float | None = None) -> None:
         """Flush pending events and release resources.
 

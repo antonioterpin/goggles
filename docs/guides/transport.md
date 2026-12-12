@@ -138,3 +138,21 @@ encoding after shutdown discards the frame and releases its shared memory;
 it cannot leave data behind the sender's stop marker. Host reader threads
 still drain frames already received from clients during graceful shutdown.
 Controls submitted after shutdown do not accumulate on a stopped host.
+
+## Closing W&B scopes
+
+Call `gg.finish_scope("train.episode1")` once the producer's threads have
+stopped logging to that exact scope. The closure request uses the same FIFO
+as the producer's events. The host forwards earlier W&B events and flushes the
+last pending history row before finishing the run asynchronously. Later events
+for that scope are ignored by W&B for the lifetime of the host. Other handlers
+continue to receive those events. Each scope must have a single producer
+process.
+
+Hosted W&B handlers require `reinit="create_new"` and a distinct W&B run for
+each scope. Standalone `WandBHandler` instances retain synchronous behavior and
+their existing `reinit` options. A host-wide worker serializes initialization
+and finalization. It can delay other lifecycle operations while a W&B call is
+slow, while the dispatch thread continues writing to active runs. The existing
+waiting behavior of `gg.finish()` includes outstanding W&B operations when it
+waits for host shutdown.
