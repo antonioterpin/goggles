@@ -23,7 +23,6 @@ import goggles as gg
 import goggles._core.integrations.wandb as wandb_module
 from goggles._core.integrations.wandb import WandBHandler
 from goggles._core.transport import LocalTransport
-from goggles.types import Event
 
 
 def _moviepy_video_importable() -> bool:
@@ -233,7 +232,14 @@ def test_tags_must_be_sequence_of_strings(mock_wandb):
 
 
 def test_wandb_init_kwargs_forwarded_on_first_event(mock_wandb):
-    init_kwargs = {"save_code": True, "settings": {"code_dir": "."}}
+    init_kwargs = {
+        "save_code": True,
+        "settings": {
+            "code_dir": ".",
+            "console": "wrap",
+            "x_disable_stats": False,
+        },
+    }
     h = WandBHandler(
         project="proj",
         entity="ent",
@@ -302,39 +308,34 @@ def test_scope_monitoring_settings_cross_process(mock_wandb):
     )
     host = LocalTransport(socket_path=socket_path)
     try:
-        host.attach(
-            handlers=[WandBHandler().to_dict()],
-            scopes=["default", "console", "system", "both", "rebound"],
-        )
-        mock_wandb.init.assert_not_called()
         subprocess.run(
             [
                 sys.executable,
                 "-c",
                 """
-import numpy as np
 import goggles as gg
+from goggles._core.integrations.wandb import WandBHandler
 
-gg.get_logger(scope="default", with_metrics=True).scalar("loss", 0.5)
-gg.get_logger(
-    scope="console", with_metrics=True, wandb_console=True
-).scalar("loss", 0.5)
-gg.get_logger(
-    scope="system", with_metrics=True, wandb_system_metrics=True
-).image("sample", np.zeros((128, 128, 3), dtype=np.uint8))
-both = gg.get_logger(
-    scope="both", with_metrics=True,
-    wandb_console=True, wandb_system_metrics=True,
+gg.attach(
+    WandBHandler(
+        console_scopes=["flowgames.environment_summary", "flowgames.console"],
+        system_metrics_scopes=[
+            "flowgames.environment_summary", "flowgames.system"
+        ],
+    ),
+    scopes=["flowgames"],
 )
-both.bind(scope="both").scalar("loss", 0.5)
-both.bind(scope="rebound").scalar("loss", 0.5)
+for scope in ("", ".console", ".system", ".environment_summary",
+              ".environment_summary.child"):
+    gg.get_logger(scope="flowgames" + scope, with_metrics=True).scalar(
+        "loss", 0.5, async_mode=False
+    )
 gg.finish()
 """,
             ],
             env={
                 **os.environ,
                 "GOGGLES_SOCKET": socket_path,
-                "GOGGLES_SHM_THRESHOLD": "1024",
             },
             check=True,
             timeout=30,
@@ -354,41 +355,60 @@ gg.finish()
         for call in mock_wandb.init.call_args_list
     }
     assert settings_by_scope == {
-        "default": {"console": "off", "x_disable_stats": True},
-        "console": {"console": "auto", "x_disable_stats": True},
-        "system": {"console": "off", "x_disable_stats": False},
-        "both": {"console": "auto", "x_disable_stats": False},
-        "rebound": {"console": "off", "x_disable_stats": True},
-    }, "Each scope should retain its own monitoring settings across transport"
-    assert (
-        sum(
-            call.args == ({"loss": 0.5},)
-            for call in mock_wandb.init.return_value.log.call_args_list
-        )
-        == 4
-    ), "All four scalar measurements should arrive without monitoring metadata"
+        "flowgames": {"console": "off", "x_disable_stats": True},
+        "flowgames.console": {"console": "auto", "x_disable_stats": True},
+        "flowgames.system": {"console": "off", "x_disable_stats": False},
+        "flowgames.environment_summary": {
+            "console": "auto",
+            "x_disable_stats": False,
+        },
+        "flowgames.environment_summary.child": {
+            "console": "off",
+            "x_disable_stats": True,
+        },
+    }, "Host should apply both serialized allowlists using exact scope names"
+    assert [
+        call.args for call in mock_wandb.init.return_value.log.call_args_list
+    ] == [({"loss": 0.5},)] * 5, (
+        "All five measurements should arrive without monitoring metadata"
+    )
 
 
 def test_scope_monitoring_preserves_other_settings(mock_wandb):
     settings = _real_wandb.Settings(
-        code_dir=".", console="wrap", x_disable_stats=False
+        code_dir=".", console="off", x_disable_stats=True
     )
-    handler = WandBHandler(wandb_init_kwargs={"settings": settings})
+    handler = WandBHandler(
+        wandb_init_kwargs={"settings": settings},
+        console_scopes=("summary",),
+        system_metrics_scopes=("summary",),
+    )
 
-    handler.handle(Event("metric", "global", {"loss": 0.5}, __file__, 1))
+    handler.handle(make_event(scope="summary", payload={"loss": 0.5}))
 
     applied = mock_wandb.init.call_args.kwargs["settings"]
     assert applied.code_dir == ".", "Run creation should preserve code_dir"
-    assert applied.console == "off", "Console capture should default to off"
-    assert applied.x_disable_stats is True, (
-        "System metrics should default to off"
+    assert applied.console == "auto", "An enabled scope should override console"
+    assert applied.x_disable_stats is False, (
+        "An enabled scope should override disabled system metrics"
     )
-    assert settings.console == "wrap", (
+    assert settings.console == "off", (
         "The input console setting should be intact"
     )
-    assert settings.x_disable_stats is False, (
+    assert settings.x_disable_stats is True, (
         "The input system monitoring setting should be intact"
     )
+
+
+def test_legacy_handler_spec_defaults_to_no_monitoring(mock_wandb):
+    handler = WandBHandler.from_dict({"data": {"project": "proj"}})
+
+    handler.handle(make_event(payload={"loss": 0.5}))
+
+    assert mock_wandb.init.call_args.kwargs["settings"] == {
+        "console": "off",
+        "x_disable_stats": True,
+    }, "Legacy handler specs should disable both monitoring options"
 
 
 def test_default_handler_name(mock_wandb):

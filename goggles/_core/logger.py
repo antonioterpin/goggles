@@ -59,9 +59,6 @@ class CoreTextLogger(TextLogger):
         scope: str,
         name: str | None = None,
         level: int = logging.NOTSET,
-        *,
-        wandb_console: bool = False,
-        wandb_system_metrics: bool = False,
         **to_bind: Any,
     ):
         """Initialize the CoreTextLogger.
@@ -73,16 +70,12 @@ class CoreTextLogger(TextLogger):
                 logger will emit. Calls below this threshold are dropped
                 before touching the transport. ``logging.NOTSET`` (the
                 default) forwards every call.
-            wandb_console: Enable W&B console capture for this scope.
-            wandb_system_metrics: Enable W&B system monitoring for this scope.
             **to_bind:
                 Optional initial persistent context to bind.
 
         """
         self.name = name
         self._scope = scope
-        self._wandb_console = wandb_console
-        self._wandb_system_metrics = wandb_system_metrics
         self._level = int(level)
         self._bound: dict[str, Any] = dict(**to_bind or {})
 
@@ -166,10 +159,6 @@ class CoreTextLogger(TextLogger):
             scope=scope,
             name=self.name,
             level=self._level,
-            wandb_console=scope == self._scope and self._wandb_console,
-            wandb_system_metrics=(
-                scope == self._scope and self._wandb_system_metrics
-            ),
             **{**self._bound, **fields},
         )
 
@@ -209,8 +198,6 @@ class CoreTextLogger(TextLogger):
             Event(
                 kind="log",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=msg,
                 filepath=filepath,
                 lineno=lineno,
@@ -249,8 +236,6 @@ class CoreTextLogger(TextLogger):
             Event(
                 kind="log",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=msg,
                 filepath=filepath,
                 lineno=lineno,
@@ -289,8 +274,6 @@ class CoreTextLogger(TextLogger):
             Event(
                 kind="log",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=msg,
                 filepath=filepath,
                 lineno=lineno,
@@ -329,8 +312,6 @@ class CoreTextLogger(TextLogger):
             Event(
                 kind="log",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=msg,
                 level=logging.ERROR,
                 filepath=filepath,
@@ -369,8 +350,6 @@ class CoreTextLogger(TextLogger):
             Event(
                 kind="log",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=msg,
                 level=logging.CRITICAL,
                 filepath=filepath,
@@ -444,8 +423,6 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
                 Event(
                     kind="metric",
                     scope=self._scope,
-                    wandb_console=self._wandb_console,
-                    wandb_system_metrics=self._wandb_system_metrics,
                     payload=scalars,
                     level=None,
                     filepath=filepath,
@@ -462,8 +439,6 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
                 Event(
                     kind="image",
                     scope=self._scope,
-                    wandb_console=self._wandb_console,
-                    wandb_system_metrics=self._wandb_system_metrics,
                     payload=img,
                     level=None,
                     filepath=filepath,
@@ -505,8 +480,6 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             Event(
                 kind="metric",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload={name: value},
                 level=None,
                 filepath=filepath,
@@ -550,8 +523,6 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             Event(
                 kind="image",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=image,
                 level=None,
                 filepath=filepath,
@@ -604,8 +575,6 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             Event(
                 kind="video",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=video,
                 level=None,
                 filepath=filepath,
@@ -650,8 +619,6 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             Event(
                 kind="artifact",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=data,
                 level=None,
                 filepath=filepath,
@@ -693,8 +660,6 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             Event(
                 kind="vector_field",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=vector_field,
                 level=None,
                 filepath=filepath,
@@ -738,8 +703,6 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             Event(
                 kind="trajectories",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=trajectories,
                 level=None,
                 filepath=filepath,
@@ -784,8 +747,6 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             Event(
                 kind="histogram",
                 scope=self._scope,
-                wandb_console=self._wandb_console,
-                wandb_system_metrics=self._wandb_system_metrics,
                 payload=histogram,
                 level=None,
                 filepath=filepath,

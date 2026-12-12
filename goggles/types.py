@@ -41,8 +41,6 @@ class Event:
         step: Optional global step index.
         time: Optional global timestamp.
         extra: Optional extra metadata.
-        wandb_console: Enable W&B console capture on lazy run initialization.
-        wandb_system_metrics: Enable W&B system monitoring on initialization.
     """
 
     kind: Kind
@@ -54,8 +52,6 @@ class Event:
     step: int | None = None
     time: float | None = None
     extra: dict[str, Any] | None = None
-    wandb_console: bool = False
-    wandb_system_metrics: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert Event to dictionary.

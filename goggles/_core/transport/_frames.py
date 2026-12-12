@@ -234,8 +234,6 @@ def _pack_large(event: Event, shm_name: str) -> bytes:
         step=event.step,
         time=event.time,
         extra=event.extra,
-        wandb_console=event.wandb_console,
-        wandb_system_metrics=event.wandb_system_metrics,
     )
     meta: dict[str, Any] = {
         "shm_name": shm_name,
@@ -279,8 +277,6 @@ def _unpack_large(payload: bytes) -> Event:
         step=stripped.step,
         time=stripped.time,
         extra=stripped.extra,
-        wandb_console=stripped.wandb_console,
-        wandb_system_metrics=stripped.wandb_system_metrics,
     )
 
 
