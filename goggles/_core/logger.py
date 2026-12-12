@@ -11,7 +11,6 @@ External code should not import from this module. Instead, depend on:
 import inspect
 import logging
 import os
-from collections.abc import Callable
 from typing import Any, TypeGuard
 
 import numpy as np
@@ -801,14 +800,6 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
         kw = {"step": step, "time": time, "async_mode": async_mode, **extra}
         metrics: dict[str, float] = {}
 
-        def add_scalar(metric_name: str, value: float) -> None:
-            nonlocal metrics
-            if metric_name in metrics:
-                # Keep both values when scalar and vector names collide.
-                batch, metrics = metrics, {}
-                self.push(batch, **kw)
-            metrics[metric_name] = value
-
         try:
             for topic, value in data.items():
                 topic_str = str(topic)
@@ -819,11 +810,11 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
                 )
 
                 if isinstance(value, (int, float, np.number)):
-                    add_scalar(name_log, float(value))
+                    self._add_scalar(name_log, float(value), metrics, kw)
                     continue
 
                 if isinstance(value, np.ndarray) and self._emit_dict_ndarray(
-                    name_log, value, kw, add_scalar
+                    name_log, value, kw, metrics
                 ):
                     continue
 
@@ -836,12 +827,34 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             if metrics:
                 self.push(metrics, **kw)
 
+    def _add_scalar(
+        self,
+        metric_name: str,
+        value: float,
+        metrics: dict[str, float],
+        kw: dict[str, Any],
+    ) -> None:
+        """Accumulate a scalar, flushing the batch before a repeated name.
+
+        Args:
+            metric_name: Fully-qualified metric name.
+            value: Scalar measurement.
+            metrics: Current batch, updated in place.
+            kw: Logging keyword arguments forwarded to push.
+
+        """
+        if metric_name in metrics:
+            batch = metrics.copy()
+            metrics.clear()
+            self.push(batch, **kw)
+        metrics[metric_name] = value
+
     def _emit_dict_ndarray(
         self,
         name_log: str,
         value: np.ndarray,
         kw: dict[str, Any],
-        add_scalar: Callable[[str, float], None],
+        metrics: dict[str, float],
     ) -> bool:
         """Route a numpy value emitted by :meth:`dictionary` to the right API.
 
@@ -850,7 +863,7 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             value: Numpy array payload.
             kw: Pre-built kwargs (``step``, ``time``, ``async_mode``, extras)
                 forwarded to the target emit method.
-            add_scalar: Callback adding a scalar to the current batch.
+            metrics: Current batch of scalar measurements.
 
         Returns:
             ``True`` if the value was recorded, ``False`` if
@@ -858,11 +871,11 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             error).
         """
         if value.size == 1:
-            add_scalar(name_log, float(value.item()))
+            self._add_scalar(name_log, float(value.item()), metrics, kw)
             return True
         if value.ndim == 1:
             for i, v in enumerate(value):
-                add_scalar(f"{name_log}_{i}", float(v))
+                self._add_scalar(f"{name_log}_{i}", float(v), metrics, kw)
             return True
         if value.ndim == 2:
             self.image(value, name=name_log, **kw)
