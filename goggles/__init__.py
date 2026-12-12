@@ -196,6 +196,8 @@ def get_logger(
     with_metrics: Literal[False] = False,
     scope: str = "global",
     level: int = logging.NOTSET,
+    wandb_console: bool = False,
+    wandb_system_metrics: bool = False,
     **to_bind: Any,
 ) -> TextLogger: ...
 
@@ -208,6 +210,8 @@ def get_logger(
     with_metrics: Literal[True],
     scope: str = "global",
     level: int = logging.NOTSET,
+    wandb_console: bool = False,
+    wandb_system_metrics: bool = False,
     **to_bind: Any,
 ) -> GogglesLogger: ...
 
@@ -219,6 +223,8 @@ def get_logger(
     with_metrics: bool = False,
     scope: str = "global",
     level: int = logging.NOTSET,
+    wandb_console: bool = False,
+    wandb_system_metrics: bool = False,
     **to_bind: Any,
 ) -> TextLogger | GogglesLogger:
     """Return a structured logger.
@@ -232,6 +238,8 @@ def get_logger(
     to return a `GogglesLogger` which exposes additional methods for logging
     metrics, media, and artifacts.
 
+    The first W&B event for a scope sets both monitoring options for its run.
+
     Args:
         name: Logger name. If None, the root logger is used.
         with_metrics: If True, return a logger exposing `.metrics`.
@@ -241,6 +249,8 @@ def get_logger(
             ``logging.DEBUG`` / ``logging.INFO`` / etc. to drop
             lower-severity records at the source. Also settable later
             via ``logger.set_level(...)``.
+        wandb_console: Enable W&B console capture for this scope.
+        wandb_system_metrics: Enable W&B system monitoring for this scope.
         **to_bind: Fields persisted and injected into every record.
 
     Returns:
@@ -261,10 +271,15 @@ def get_logger(
         >>> dbg.debug("detailed trace")
 
     """
-    if with_metrics:
-        return _make_goggles_logger(name, scope, level, **to_bind)
-    else:
-        return _make_text_logger(name, scope, level, **to_bind)
+    make_logger = _make_goggles_logger if with_metrics else _make_text_logger
+    return make_logger(
+        name,
+        scope,
+        level,
+        wandb_console=wandb_console,
+        wandb_system_metrics=wandb_system_metrics,
+        **to_bind,
+    )
 
 
 @runtime_checkable

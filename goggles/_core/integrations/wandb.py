@@ -434,7 +434,12 @@ class WandBHandler:
         extra = dict(getattr(event, "extra", {}) or {})
         extra_config = extra.pop("config_wandb", {})
 
-        run = self._get_or_create_run(scope, extra_config)
+        run = self._get_or_create_run(
+            scope,
+            extra_config,
+            wandb_console=getattr(event, "wandb_console", False),
+            wandb_system_metrics=getattr(event, "wandb_system_metrics", False),
+        )
 
         if kind == "metric":
             self._handle_metric(run, payload, step, extra, scope)
@@ -849,12 +854,21 @@ class WandBHandler:
         pending["logs"] = {}
         pending["step"] = None
 
-    def _get_or_create_run(self, scope: str, extra_config: dict) -> Run:
+    def _get_or_create_run(
+        self,
+        scope: str,
+        extra_config: dict,
+        *,
+        wandb_console: bool = False,
+        wandb_system_metrics: bool = False,
+    ) -> Run:
         """Get or create a W&B run for the given scope.
 
         Args:
             scope: The scope for which to get or create the W&B run.
             extra_config: Additional config to pass when creating a new run.
+            wandb_console: Enable console capture for the new run.
+            wandb_system_metrics: Enable system monitoring for the new run.
 
         Returns:
             The W&B run associated with the given scope.
@@ -868,6 +882,17 @@ class WandBHandler:
             if scope == self.GLOBAL_SCOPE and self._base_run_name
             else f"{self._base_run_name or 'run'}-{scope}"
         )
+        init_kwargs = self._wandb_init_kwargs.copy()
+        settings = init_kwargs.pop("settings", None)
+        monitoring = {
+            "console": "auto" if wandb_console else "off",
+            "x_disable_stats": not wandb_system_metrics,
+        }
+        if isinstance(settings, wandb.Settings):
+            settings = settings.model_copy(update=monitoring)
+        else:
+            settings = {**(settings or {}), **monitoring}
+
         run = wandb.init(
             project=self._project,
             entity=self._entity,
@@ -876,7 +901,8 @@ class WandBHandler:
             group=self._group,
             tags=list(self._tags) if self._tags is not None else None,
             reinit=self._reinit,
-            **self._wandb_init_kwargs,
+            settings=settings,
+            **init_kwargs,
         )
         self._runs[scope] = run
         return run

@@ -3,6 +3,11 @@ import importlib
 import inspect
 import logging
 import os
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -17,6 +22,8 @@ from wandb.sdk.internal.datastore import DataStore
 import goggles as gg
 import goggles._core.integrations.wandb as wandb_module
 from goggles._core.integrations.wandb import WandBHandler
+from goggles._core.transport import LocalTransport
+from goggles.types import Event
 
 
 def _moviepy_video_importable() -> bool:
@@ -61,6 +68,7 @@ def _capture_logger_messages(
 @pytest.fixture
 def mock_wandb(monkeypatch):
     mock = MagicMock()
+    mock.Settings = _real_wandb.Settings
     mock.init.__signature__ = inspect.signature(_real_wandb.init)
     monkeypatch.setattr(wandb_module, "wandb", mock)
     return mock
@@ -142,6 +150,7 @@ def test_get_or_create_run_creates_new(mock_wandb):
         group=None,
         tags=None,
         reinit="create_new",
+        settings={"console": "off", "x_disable_stats": True},
     )
     assert h._runs["scope1"] == run, (
         "Run should be cached under the given scope"
@@ -244,7 +253,7 @@ def test_wandb_init_kwargs_forwarded_on_first_event(mock_wandb):
         tags=None,
         reinit="create_new",
         save_code=True,
-        settings={"code_dir": "."},
+        settings={"code_dir": ".", "console": "off", "x_disable_stats": True},
     )
 
 
@@ -282,7 +291,103 @@ def test_wandb_init_kwargs_roundtrip_serialization(mock_wandb):
         tags=None,
         reinit="create_new",
         save_code=True,
-        settings={"code_dir": "."},
+        settings={"code_dir": ".", "console": "off", "x_disable_stats": True},
+    )
+
+
+def test_scope_monitoring_settings_cross_process(mock_wandb):
+    socket_dir = tempfile.gettempdir() if os.name == "nt" else "/tmp"
+    socket_path = os.path.join(
+        socket_dir, f"gg-wandb-{uuid.uuid4().hex[:8]}.sock"
+    )
+    host = LocalTransport(socket_path=socket_path)
+    try:
+        host.attach(
+            handlers=[WandBHandler().to_dict()],
+            scopes=["default", "console", "system", "both", "rebound"],
+        )
+        mock_wandb.init.assert_not_called()
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import numpy as np
+import goggles as gg
+
+gg.get_logger(scope="default", with_metrics=True).scalar("loss", 0.5)
+gg.get_logger(
+    scope="console", with_metrics=True, wandb_console=True
+).scalar("loss", 0.5)
+gg.get_logger(
+    scope="system", with_metrics=True, wandb_system_metrics=True
+).image("sample", np.zeros((128, 128, 3), dtype=np.uint8))
+both = gg.get_logger(
+    scope="both", with_metrics=True,
+    wandb_console=True, wandb_system_metrics=True,
+)
+both.bind(scope="both").scalar("loss", 0.5)
+both.bind(scope="rebound").scalar("loss", 0.5)
+gg.finish()
+""",
+            ],
+            env={
+                **os.environ,
+                "GOGGLES_SOCKET": socket_path,
+                "GOGGLES_SHM_THRESHOLD": "1024",
+            },
+            check=True,
+            timeout=30,
+        )
+        deadline = time.monotonic() + 5
+        while mock_wandb.init.call_count < 5 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        host.shutdown()
+        Path(socket_path + ".lock").unlink(missing_ok=True)
+
+    assert mock_wandb.init.call_count == 5, (
+        "Each scope should initialize exactly one W&B run"
+    )
+    settings_by_scope = {
+        call.kwargs["config"]["scope"]: call.kwargs["settings"]
+        for call in mock_wandb.init.call_args_list
+    }
+    assert settings_by_scope == {
+        "default": {"console": "off", "x_disable_stats": True},
+        "console": {"console": "auto", "x_disable_stats": True},
+        "system": {"console": "off", "x_disable_stats": False},
+        "both": {"console": "auto", "x_disable_stats": False},
+        "rebound": {"console": "off", "x_disable_stats": True},
+    }, "Each scope should retain its own monitoring settings across transport"
+    assert (
+        sum(
+            call.args == ({"loss": 0.5},)
+            for call in mock_wandb.init.return_value.log.call_args_list
+        )
+        == 4
+    ), "All four scalar measurements should arrive without monitoring metadata"
+
+
+def test_scope_monitoring_preserves_other_settings(mock_wandb):
+    settings = _real_wandb.Settings(
+        code_dir=".", console="wrap", x_disable_stats=False
+    )
+    handler = WandBHandler(wandb_init_kwargs={"settings": settings})
+
+    handler.handle(Event("metric", "global", {"loss": 0.5}, __file__, 1))
+
+    applied = mock_wandb.init.call_args.kwargs["settings"]
+    assert applied.code_dir == ".", "Run creation should preserve code_dir"
+    assert applied.console == "off", "Console capture should default to off"
+    assert applied.x_disable_stats is True, (
+        "System metrics should default to off"
+    )
+    assert settings.console == "wrap", (
+        "The input console setting should be intact"
+    )
+    assert settings.x_disable_stats is False, (
+        "The input system monitoring setting should be intact"
     )
 
 
