@@ -892,16 +892,18 @@ class LocalTransport:
     def emit_sync(self, event: Event) -> None:
         """Route an event and (host) block until the bus has seen it.
 
-        Host mode waits for dispatch in queue order, including admission
-        to any handler buffer. Calls from the drain thread dispatch inline.
-        Client mode performs a best-effort local send queue flush without a
-        cross-process acknowledgment.
+        In host mode the event is dispatched inline on the caller thread.
+        In client mode this enqueues the event and then waits for the
+        send queue to drain (best-effort; there is no cross-process ack).
 
         Args:
             event: Event to route.
         """
         if self._is_host:
-            self._emit_sync_host(event)
+            try:
+                self._bus.emit(event)
+            except Exception:
+                _log.exception("Handler raised in emit_sync")
             return
         if not self._running:
             return
@@ -922,38 +924,6 @@ class LocalTransport:
             "emit_sync: send queue did not drain within 5s; "
             "continuing without ack"
         )
-
-    def _emit_sync_host(self, event: Event) -> None:
-        """Dispatch a synchronous host event in FIFO order.
-
-        Drain-thread calls dispatch inline to avoid waiting on themselves.
-
-        Args:
-            event: Event to dispatch before returning.
-        """
-        if threading.current_thread() is self._drain_thread:
-            # Reentrant logging already runs on the dispatch thread.
-            self._bus.emit(event)
-            return
-        done = threading.Event()
-        with self._state_lock:
-            if not self._running:
-                return
-            self._drain_queue.put(partial(self._dispatch_sync, event, done))
-        done.wait()
-
-    def _dispatch_sync(self, event: Event, done: threading.Event) -> None:
-        """Dispatch a queued synchronous event and release its waiter.
-
-        Args:
-            event: Event to dispatch unless the drain was aborted.
-            done: Signal completed or discarded dispatch.
-        """
-        try:
-            if not self._drain_aborted.is_set():
-                self._bus.emit(event)
-        finally:
-            done.set()
 
     def attach(self, handlers: list[dict], scopes: list[str]) -> None:
         """Attach handlers under the given scopes.

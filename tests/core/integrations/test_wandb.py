@@ -132,7 +132,7 @@ def _emit_hosted(
         event: Event to emit through the host.
     """
     host.attach([handler.to_dict()], [event.scope])
-    host.emit_sync(event)
+    host.emit(event)
     host.shutdown()
 
 
@@ -604,9 +604,8 @@ def test_distinct_names_coexist_on_bus(host: LocalTransport) -> None:
     train = WandBHandler(project="train", name="wandb.train")
     evaluation = WandBHandler(project="eval", name="wandb.eval")
 
-    host.attach([train.to_dict(), evaluation.to_dict()], scopes=["global"])
-    host.emit_sync(make_event(kind="log"))
     bus = host._bus
+    bus.attach([train.to_dict(), evaluation.to_dict()], scopes=["global"])
 
     assert set(bus.handlers) == {"wandb.train", "wandb.eval"}, (
         "Both distinctly named handlers must register on the bus"

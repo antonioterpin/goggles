@@ -143,12 +143,13 @@ Controls submitted after shutdown do not accumulate on a stopped host.
 
 Call `gg.finish_scope("train.episode1")` once the producer's threads have
 stopped logging to that exact scope. The closure request uses the same FIFO
-as the producer's events. The host forwards earlier W&B events and flushes the
-last pending history row before finishing the run asynchronously. Later events
-for that scope are ignored by W&B for the lifetime of the host. Other handlers
-continue to receive those events. Each scope must have a single producer
-process. The host ignores scope closure requests while no W&B handler is
-attached.
+as queued log events. Synchronous host logging runs inline and can overtake
+a queued closure request. The host forwards earlier queued W&B events and
+flushes the last pending history row before finishing the run asynchronously.
+W&B ignores later events for that scope for the lifetime of the host.
+Other handlers continue to receive those events. Each scope must have a
+single producer process. The host ignores scope closure requests while no
+W&B handler is attached.
 
 Use `gg.attach()` to register W&B handlers. Goggles always initializes an
 independent run for each scope using the SDK's `reinit="create_new"` so one

@@ -225,28 +225,6 @@ def test_scope_close_during_init_preserves_fifo_and_other_runs(
     ), "Scope closure must affect only the W&B handler"
 
 
-def test_host_sync_orders_after_scope_close(tmp_path: Path, sdk: _SDK) -> None:
-    """Order synchronous host writes with queued events and closure."""
-    host = LocalTransport(str(tmp_path / "host.sock"))
-    try:
-        host.attach([WandBHandler().to_dict()], ["train"])
-        host.emit_sync(_metric("train.active", 1))
-        assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m1": 1}), (
-            "Sync write must follow the queued attach"
-        )
-        host.emit(_metric("train.active", 2))
-        host.finish_scope("train.active")
-        host.emit_sync(_metric("train.active", 3))
-    finally:
-        sdk.release()
-        host.shutdown()
-    assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m2": 2}), (
-        "Earlier async write must survive closure"
-    )
-    assert sdk.active.rows.empty(), "Sync write must follow the queued close"
-    assert sdk.active.finishes == 1, "Closed run must finish exactly once"
-
-
 def _observe_close(
     entered: threading.Event,
     close: Callable[[WandBHandler], None],
@@ -281,11 +259,11 @@ def test_detach_waits_for_init_and_finish(
         ) as close:
             host.attach([first.to_dict()], ["train.pending"])
             host.attach([second.to_dict()], ["train.active"])
-            host.emit_sync(_metric("train.active", 8))
+            host.emit(_metric("train.active", 8))
             assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m8": 8}), (
                 "The second handler must have an active run before detach"
             )
-            host.emit_sync(_metric("train.pending", 7, step=3))
+            host.emit(_metric("train.pending", 7, step=3))
             assert sdk.init_entered.wait(_WAIT), (
                 "Detached run must be initializing"
             )
@@ -339,7 +317,7 @@ def test_failed_init_does_not_retry_or_block_other_scopes(
         host.emit(_metric("train.pending", 1))
         assert sdk.init_entered.wait(_WAIT), "Failing scope must start init"
         host.emit(_metric("train.pending", 2))
-        host.emit_sync(_metric("train.active", 3))
+        host.emit(_metric("train.active", 3))
         sdk.allow_init.set()
         assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m3": 3}), (
             "A failed init must not stop the worker"
@@ -364,7 +342,7 @@ def test_bounded_shutdown_allows_late_wandb_cleanup(
     host = LocalTransport(str(tmp_path / "host.sock"))
     try:
         host.attach([WandBHandler().to_dict()], ["train"])
-        host.emit_sync(_metric("train.pending", 1, step=2))
+        host.emit(_metric("train.pending", 1, step=2))
         assert sdk.init_entered.wait(_WAIT), "Run must be initializing"
         host.shutdown(timeout=0.1)
         assert not sdk.pending.finish_entered.is_set(), (
@@ -389,12 +367,8 @@ def test_scope_close_before_attachment_is_ignored(
     host = LocalTransport(str(tmp_path / "host.sock"))
     try:
         host.finish_scope("train.active")
-        host.emit_sync(_metric("train.active", 1))
-        assert host._bus._wandb_lifecycle is None, (
-            "A close request alone must not create a W&B integration"
-        )
         host.attach([WandBHandler().to_dict()], ["train"])
-        host.emit_sync(_metric("train.active", 2))
+        host.emit(_metric("train.active", 2))
         assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m2": 2}), (
             "A W&B handler must accept a scope closed before attachment"
         )
@@ -413,7 +387,7 @@ def test_pending_wandb_events_snapshot_mutable_data(
     extra = {"metadata": {"label": "original"}}
     try:
         host.attach([WandBHandler().to_dict()], ["train"])
-        host.emit_sync(gg.Event("metric", "train.pending", first, "test", 1))
+        host.emit(gg.Event("metric", "train.pending", first, "test", 1))
         assert sdk.init_entered.wait(_WAIT), "First event must start gated init"
         host.emit_sync(
             gg.Event("metric", "train.pending", second, "test", 2, extra=extra)
