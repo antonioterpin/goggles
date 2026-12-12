@@ -77,9 +77,7 @@ def setup_logging(project_root: Path | str = "examples/logs") -> None:
     # Optional: WandB. Attach only when the integration is importable.
     if WandBHandler is not None:
         gg.attach(
-            WandBHandler(
-                project="goggles-demo", run_name="app_run", reinit="create_new"
-            ),
+            WandBHandler(project="goggles-demo", run_name="app_run"),
             scopes=[LIBRARY_SCOPE],
         )
 

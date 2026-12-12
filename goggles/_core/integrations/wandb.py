@@ -11,7 +11,7 @@ from copy import deepcopy
 from functools import partial
 from pathlib import Path
 from queue import SimpleQueue
-from typing import Any, ClassVar, Literal, TypeAlias, cast
+from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
 import plotly.graph_objects as go
@@ -173,9 +173,6 @@ def create_plotly_trajectories_figure(trajectories: np.ndarray) -> Any:
 
 
 Run = Any  # wandb.sdk.wandb_run.Run
-Reinit: TypeAlias = Literal[
-    "default", "return_previous", "finish_previous", "create_new"
-]
 
 
 def _flatten_logs(
@@ -214,18 +211,15 @@ class _WandBLifecycle:
     def __init__(
         self,
         dispatch: Callable[[Callable[[], None]], None],
-        closures: set[str],
     ) -> None:
         """Set up shared W&B state with a worker started on first use.
 
         Args:
             dispatch: Schedule replay on the host drain thread.
-            closures: Scope closures recorded by ordered requests.
         """
         self.dispatch = dispatch
-        self._closed_scopes = closures.copy()
-        self._attached: set[WandBHandler] = set()
-        self._detached: set[WandBHandler] = set()
+        self._closed_scopes: set[str] = set()
+        self._handlers: set[WandBHandler] = set()
         self._jobs: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
         self._thread: threading.Thread | None = None
         self._handlers_changed = threading.Condition()
@@ -237,23 +231,7 @@ class _WandBLifecycle:
             handler: Newly registered W&B handler.
         """
         with self._handlers_changed:
-            self._attached.add(handler)
-
-    def detach(self, handler: WandBHandler) -> Callable[[], None]:
-        """Take over closure of a handler before the bus unlocks its routes.
-
-        Retirement and any SDK writes run outside the bus lock.
-
-        Args:
-            handler: Handler whose last route was removed.
-
-        Returns:
-            Retirement operation to run after releasing the routing lock.
-        """
-        with self._handlers_changed:
-            self._attached.remove(handler)
-            self._detached.add(handler)
-        return partial(handler._retire, self)
+            self._handlers.add(handler)
 
     def finish_scope(self, scope: str) -> None:
         """Record closure and request any active run handoffs.
@@ -261,11 +239,11 @@ class _WandBLifecycle:
         Args:
             scope: Exact W&B scope to close.
         """
-        if scope in self._closed_scopes:
-            return
-        self._closed_scopes.add(scope)
         with self._handlers_changed:
-            handlers = self._attached.copy()
+            if not self._handlers or scope in self._closed_scopes:
+                return
+            self._closed_scopes.add(scope)
+            handlers = self._handlers.copy()
         for handler in handlers:
             handler._finish_scope(scope)
 
@@ -283,15 +261,6 @@ class _WandBLifecycle:
                 self._thread.start()
             self._jobs.put(job)
 
-    def _release_detached(self, handler: WandBHandler) -> None:
-        """Release a detached handler once the worker owns its remaining work.
-
-        Args:
-            handler: Retired handler with no pending init results.
-        """
-        with self._handlers_changed:
-            self._detached.discard(handler)
-
     def _handler_closed(self, handler: WandBHandler) -> None:
         """Record handler completion and wake host shutdown.
 
@@ -299,22 +268,17 @@ class _WandBLifecycle:
             handler: Handler that has closed and waited for its jobs.
         """
         with self._handlers_changed:
-            self._attached.discard(handler)
-            self._detached.discard(handler)
+            self._handlers.discard(handler)
             self._handlers_changed.notify_all()
 
     def close(self) -> None:
-        """Close remaining detached handlers and join the lifecycle worker.
+        """Join the worker after every bound handler has finished closing.
 
-        EventBus closes attached handlers. The stop marker follows all jobs
-        once those handlers have completed, including any queued detached work.
+        The registry also includes any handler closing on the dispatch thread
+        if host shutdown has timed out waiting for a detach.
         """
         with self._handlers_changed:
-            detached = self._detached.copy()
-        for handler in detached:
-            handler.close()
-        with self._handlers_changed:
-            while self._attached:
+            while self._handlers:
                 self._handlers_changed.wait()
             thread = self._thread
             if thread is not None:
@@ -375,7 +339,6 @@ class WandBHandler:
         config: Mapping[str, Any] | None = None,
         group: str | None = None,
         tags: Sequence[str] | None = None,
-        reinit: Reinit = "create_new",
         wandb_init_kwargs: Mapping[str, Any] | None = None,
         name: str = "wandb",
         *,
@@ -403,11 +366,9 @@ class WandBHandler:
                 Pass an iterable of strings (e.g. ``["baseline", "v2"]``).
                 A bare string is rejected because W&B would silently
                 iterate it character by character.
-            reinit: W&B reinitialization strategy when opening runs.
-                One of:
-                {"finish_previous", "return_previous", "create_new", "default"}.
             wandb_init_kwargs: Additional keyword arguments forwarded to
-                ``wandb.init``.
+                ``wandb.init``. Invalid or handler-owned keys raise
+                ``ValueError``.
             name: Stable handler identifier. The event bus keys handlers
                 by it, so give each concurrently attached W&B handler a
                 distinct name.
@@ -417,8 +378,6 @@ class WandBHandler:
                 enabled. Defaults to no enabled scopes.
 
         Raises:
-            ValueError: If `reinit` is not a valid option, or if
-                `wandb_init_kwargs` contains invalid or handler-owned keys.
             TypeError: If tags or monitoring scopes are supplied as a bare
                 string or contain non-string items.
         """
@@ -427,18 +386,6 @@ class WandBHandler:
         # Ensure that Goggles logs are not propagated to the root logger
         # to avoid duplicates
         self._logger.propagate = False
-        valid_reinit: set[str] = {
-            "finish_previous",
-            "return_previous",
-            "create_new",
-            "default",
-        }
-        if reinit not in valid_reinit:
-            raise ValueError(
-                f"Invalid reinit value '{reinit}'. Must be one of: "
-                f"{', '.join(valid_reinit)}."
-            )
-
         if isinstance(tags, str):
             raise TypeError(
                 "tags must be a sequence of strings, not a single str. "
@@ -462,7 +409,6 @@ class WandBHandler:
         self._config: dict[str, Any] = (
             dict(config) if config is not None else {}
         )
-        self._reinit: Reinit = reinit or "finish_previous"
         self._wandb_init_kwargs = self._validate_wandb_init_kwargs(
             wandb_init_kwargs
         )
@@ -481,8 +427,6 @@ class WandBHandler:
         self._console_scopes = tuple(console_scopes)
         self._system_metrics_scopes = tuple(system_metrics_scopes)
         self._runs: dict[str, Run] = {}
-        self._wandb_run: Run | None = None
-        self._current_scope: str | None = None
         self._step_guard = StepGuard()
         # Pending writes batched per scope, keyed by step. The W&B cloud
         # backend treats multiple ``run.log({...}, step=N)`` calls at the
@@ -568,62 +512,41 @@ class WandBHandler:
     def open(self) -> None:
         """Do nothing. Run is initialized on handle."""
 
-    def handle(self, event: Any) -> None:
-        """Handle an event directly or admit it to hosted W&B dispatch.
-
-        Standalone handling initializes runs inline. Hosted events for a
-        pending run are buffered until initialization completes.
-
-        Args:
-            event: The Goggles event to process.
-        """
-        if self._lifecycle is None:
-            self._write(event)
-        else:
-            self._handle_hosted(event, self._lifecycle)
-
-    def _validate_hosted_reinit(self) -> None:
-        """Require hosted initialization to create an independent SDK run.
-
-        Raises:
-            ValueError: If the reinit mode is incompatible with hosting.
-        """
-        if self._reinit != "create_new":
-            raise ValueError('Hosted W&B requires reinit="create_new".')
-
     def _bind_lifecycle(
         self,
         dispatch: Callable[[Callable[[], None]], None],
         lifecycle: _WandBLifecycle | None,
-        closures: set[str],
     ) -> _WandBLifecycle:
         """Register a hosted handler, creating the integration on demand.
 
         Args:
             dispatch: Schedule replay on the host drain thread.
             lifecycle: Shared integration if a W&B handler already attached.
-            closures: Scope closures received before the first attachment.
 
         Returns:
             Shared integration bound to this handler.
         """
-        self._validate_hosted_reinit()
         if lifecycle is None:
-            lifecycle = _WandBLifecycle(dispatch, closures)
+            lifecycle = _WandBLifecycle(dispatch)
         lifecycle._register(self)
         self._lifecycle = lifecycle
         return lifecycle
 
-    def _handle_hosted(self, event: Event, lifecycle: _WandBLifecycle) -> None:
-        """Write to an active run or buffer the event until initialization.
+    def handle(self, event: Event) -> None:
+        """Write to an active run or snapshot the event pending initialization.
 
-        The write lock covers run ownership, buffering, and writes. The first
-        event for a scope submits its initialization job without waiting.
+        The write lock protects buffering, replay, and handoff. The first
+        event for a scope submits initialization without waiting.
 
         Args:
             event: Event received on host dispatch.
-            lifecycle: Shared worker and exact-scope closure state.
+
+        Raises:
+            RuntimeError: If the handler is not attached to a logging host.
         """
+        lifecycle = self._lifecycle
+        if lifecycle is None:
+            raise RuntimeError("Attach W&B handlers with goggles.attach().")
         scope = event.scope or self.GLOBAL_SCOPE
         with self._write_lock:
             if (
@@ -632,8 +555,9 @@ class WandBHandler:
                 or scope in lifecycle._closed_scopes
             ):
                 return
-            if scope in self._runs:
-                self._write(event)
+            run = self._runs.get(scope)
+            if run is not None:
+                self._write(run, event)
                 return
             # Host events may still share mutable data with the caller.
             event = deepcopy(event)
@@ -717,18 +641,17 @@ class WandBHandler:
                     exc_info=error,
                 )
             else:
-                self._runs[scope] = future.result()
+                run = future.result()
+                self._runs[scope] = run
                 for event in events:
                     try:
-                        self._write(event)
+                        self._write(run, event)
                     except Exception:
                         logging.getLogger(__name__).exception(
                             "W&B replay failed for scope %s", scope
                         )
                 if self._retired or scope in lifecycle._closed_scopes:
                     self._handoff(scope)
-            if self._retired and not self._initializing:
-                lifecycle._release_detached(self)
 
     def _finish_scope(self, scope: str) -> None:
         """Hand off an active run for a scope already marked closed by the host.
@@ -741,22 +664,6 @@ class WandBHandler:
         """
         with self._write_lock:
             self._handoff(scope)
-
-    def _retire(self, lifecycle: _WandBLifecycle) -> None:
-        """Stop accepting events and hand off active runs under the write lock.
-
-        Keep the handler registered for shutdown while init results still need
-        replay. This method leaves those results for dispatch or a close thread.
-
-        Args:
-            lifecycle: Shared worker and registry of retired handlers.
-        """
-        with self._write_lock:
-            self._retired = True
-            for scope in list(self._runs):
-                self._handoff(scope)
-            if not self._initializing:
-                lifecycle._release_detached(self)
 
     def _handoff(self, scope: str) -> None:
         """Flush the final row and transfer the run to the worker.
@@ -802,18 +709,19 @@ class WandBHandler:
         finally:
             finish.set_result(None)
 
-    def _write(self, event: Any) -> None:
+    def _write(self, run: Run, event: Event) -> None:
         """Apply step checks and forward an event through the W&B handlers.
 
-        Hosted callers hold the write lock and have already published the run.
+        The dispatch writer holds the write lock.
 
         Args:
-            event: Event from standalone handling, live dispatch, or replay.
+            run: Initialized SDK run for the event scope.
+            event: Event from live dispatch or replay.
         """
-        scope = getattr(event, "scope", None) or self.GLOBAL_SCOPE
-        kind = getattr(event, "kind", None) or "metric"
-        step = getattr(event, "step", None)
-        payload = getattr(event, "payload", None)
+        scope = event.scope or self.GLOBAL_SCOPE
+        kind = event.kind
+        step = event.step
+        payload = event.payload
 
         # Artifacts are step-less and bypass the monotonic-step check.
         if kind != "artifact" and self._step_guard.check(scope, step):
@@ -827,10 +735,8 @@ class WandBHandler:
 
         # Copy so our .pop(...) calls don't mutate the shared event.extra
         # that other handlers on the same bus will read afterwards.
-        extra = dict(getattr(event, "extra", {}) or {})
-        extra_config = extra.pop("config_wandb", {})
-
-        run = self._get_or_create_run(scope, extra_config)
+        extra = dict(event.extra or {})
+        extra.pop("config_wandb", None)
 
         if kind == "metric":
             self._handle_metric(run, payload, step, extra, scope)
@@ -1132,48 +1038,27 @@ class WandBHandler:
             self._stage(run, scope, step, logs)
 
     def close(self) -> None:
-        """Flush scope data and finalize or hand off runs.
+        """Replay pending events and wait for this handler's finalization jobs.
 
-        Standalone calls finish runs before returning. Hosted calls replay
-        pending events and wait for this handler's finalization jobs.
+        Claim replay directly during detach or shutdown. Wait outside the
+        write lock so a completed init does not depend on dispatch callbacks.
+        The last finish job covers this handler's earlier jobs in the FIFO.
         """
         lifecycle = self._lifecycle
-        if lifecycle is not None:
-            try:
-                self._close_hosted(lifecycle)
-            finally:
-                lifecycle._handler_closed(self)
+        if lifecycle is None:
             return
-        for scope in list(self._pending.keys()):
-            self._flush_pending(scope)
-        for run in list(self._runs.values()):
-            if run is not None:
-                try:
-                    run.finish()
-                except Exception as exc:
-                    self._logger.warning("Failed to finish W&B run: %s", exc)
-        self._runs.clear()
-        self._pending.clear()
-        self._wandb_run = None
-        self._current_scope = None
-
-    def _close_hosted(self, lifecycle: _WandBLifecycle) -> None:
-        """Retire the handler and claim any replay left after dispatch stops.
-
-        The close thread waits for init results outside the write lock. Run
-        finalization stays on the shared worker. The last finish job covers
-        this handler's earlier jobs in the worker FIFO.
-
-        Args:
-            lifecycle: Shared worker and retirement state for the host.
-        """
-        self._retire(lifecycle)
-        with self._write_lock:
-            pending = list(self._initializing.items())
-        for scope, (future, _) in pending:
-            self._replay(lifecycle, scope, future)
-        if self._last_finish is not None:
-            self._last_finish.result()
+        try:
+            with self._write_lock:
+                self._retired = True
+                for scope in list(self._runs):
+                    self._handoff(scope)
+                pending = list(self._initializing.items())
+            for scope, (future, _) in pending:
+                self._replay(lifecycle, scope, future)
+            if self._last_finish is not None:
+                self._last_finish.result()
+        finally:
+            lifecycle._handler_closed(self)
 
     def to_dict(self) -> dict:
         """Serialize the handler and its monitoring scope lists for attachment.
@@ -1189,7 +1074,6 @@ class WandBHandler:
                 "entity": self._entity,
                 "run_name": self._base_run_name,
                 "config": self._config,
-                "reinit": self._reinit,
                 "group": self._group,
                 "tags": list(self._tags) if self._tags is not None else None,
                 "wandb_init_kwargs": self._wandb_init_kwargs,
@@ -1219,7 +1103,6 @@ class WandBHandler:
             entity=data.get("entity"),
             run_name=data.get("run_name"),
             config=data.get("config"),
-            reinit=data.get("reinit", "create_new"),
             group=data.get("group"),
             tags=data.get("tags"),
             wandb_init_kwargs=data.get("wandb_init_kwargs"),
@@ -1279,24 +1162,6 @@ class WandBHandler:
         pending["logs"] = {}
         pending["step"] = None
 
-    def _get_or_create_run(self, scope: str, extra_config: dict) -> Run:
-        """Get or create a W&B run with the scope's monitoring settings.
-
-        Args:
-            scope: The scope for which to get or create the W&B run.
-            extra_config: Additional config to pass when creating a new run.
-
-        Returns:
-            The W&B run associated with the given scope.
-
-        """
-        run = self._runs.get(scope)
-        if run is not None:
-            return run
-        run = self._init_run(scope, extra_config)
-        self._runs[scope] = run
-        return run
-
     def _init_run(self, scope: str, extra_config: dict) -> Run:
         """Create an SDK run with the scope's configuration and monitoring.
 
@@ -1330,7 +1195,7 @@ class WandBHandler:
             config={**self._config, "scope": scope, **extra_config},
             group=self._group,
             tags=list(self._tags) if self._tags is not None else None,
-            reinit=self._reinit,
+            reinit="create_new",
             settings=settings,
             **init_kwargs,
         )

@@ -7,6 +7,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Removed the `reinit` argument from `WandBHandler` and its serialized
+  configuration. Goggles always uses `wandb.init(reinit="create_new")`.
+  Independent run ownership lets a scope initialize or finish
+  asynchronously without reusing or closing another scope's run.
+  To migrate, remove the `reinit` argument from `WandBHandler(...)` calls.
+
 ## [0.3.7] - 2026-10-28
 
 ### Fixed

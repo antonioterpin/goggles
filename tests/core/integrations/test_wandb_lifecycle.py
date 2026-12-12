@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from queue import Queue
 from typing import Any
@@ -246,95 +247,85 @@ def test_host_sync_orders_after_scope_close(tmp_path: Path, sdk: _SDK) -> None:
     assert sdk.active.finishes == 1, "Closed run must finish exactly once"
 
 
-@pytest.mark.parametrize("attach_second", [False, True])
-def test_shutdown_replays_initializing_detached_handler(
-    tmp_path: Path,
-    sdk: _SDK,
-    monkeypatch: pytest.MonkeyPatch,
-    attach_second: bool,
+def _observe_close(
+    entered: threading.Event,
+    close: Callable[[WandBHandler], None],
+    handler: WandBHandler,
 ) -> None:
-    """Wait for a detached handler to replay and finish during shutdown."""
+    """Signal that the last-route detach has entered handler close.
+
+    Args:
+        entered: Signal observed by the test controlling SDK gates.
+        close: Original handler close operation.
+        handler: Handler to close.
+    """
+    entered.set()
+    close(handler)
+
+
+@pytest.mark.parametrize("bounded_shutdown", [False, True])
+def test_detach_waits_for_init_and_finish(
+    tmp_path: Path, sdk: _SDK, bounded_shutdown: bool
+) -> None:
+    """Complete replay inline during detach and keep bounded shutdown safe."""
     host = LocalTransport(str(tmp_path / "host.sock"))
-    drained = threading.Event()
-    close_bus = host._bus.shutdown
-    monkeypatch.setattr(
-        host._bus, "shutdown", _ObserveShutdown(close_bus, drained)
-    )
-    closing = threading.Thread(target=host.shutdown, daemon=True)
-    close_spy = patch.object(
-        WandBHandler, "close", autospec=True, side_effect=WandBHandler.close
-    )
-    observed = close_spy.start()
+    entered = threading.Event()
+    first = WandBHandler(name="first")
+    second = WandBHandler(name="second")
     try:
-        first = WandBHandler(run_name="first")
-        second = WandBHandler(name="other")
-        host.attach([first.to_dict()], ["train.pending"])
-        if attach_second:
+        with patch.object(
+            WandBHandler,
+            "close",
+            autospec=True,
+            side_effect=partial(_observe_close, entered, WandBHandler.close),
+        ) as close:
+            host.attach([first.to_dict()], ["train.pending"])
             host.attach([second.to_dict()], ["train.active"])
-        host.emit(_metric("train.pending", 7, step=3))
-        assert sdk.init_entered.wait(_WAIT), "Detached run must be initializing"
-        host.detach(first.name, "train.pending")
-        host.emit_sync(_metric("train.active", 8))
-        closing.start()
-        assert drained.wait(_WAIT), "Detach must allow transport drain to exit"
-        sdk.allow_init.set()
-        assert sdk.pending.finish_entered.wait(_WAIT), (
-            "Shutdown must claim and finish the detached init result"
-        )
-        assert closing.is_alive(), "Shutdown must wait for in-flight finish"
-        assert sdk.pending.rows.get(timeout=_WAIT) == (3, {"m7": 7}), (
-            "Shutdown must flush the detached handler's buffered event"
-        )
+            host.emit_sync(_metric("train.active", 8))
+            assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m8": 8}), (
+                "The second handler must have an active run before detach"
+            )
+            host.emit_sync(_metric("train.pending", 7, step=3))
+            assert sdk.init_entered.wait(_WAIT), (
+                "Detached run must be initializing"
+            )
+            host.detach(first.name, "train.pending")
+            assert entered.wait(_WAIT), "Dispatch must enter blocking detach"
+            host.emit(_metric("train.active", 9))
+            if bounded_shutdown:
+                host.shutdown(timeout=0.1)
+                assert not sdk.pending.finish_entered.is_set(), (
+                    "Bounded shutdown must return before gated init completes"
+                )
+            sdk.allow_init.set()
+            assert sdk.pending.finish_entered.wait(_WAIT), (
+                "Detach must reach finish without waiting for a drain callback"
+            )
+            assert sdk.pending.rows.get(timeout=_WAIT) == (3, {"m7": 7}), (
+                "Detach must replay and flush the buffered event before finish"
+            )
+            assert sdk.active.rows.empty(), (
+                "Events behind detach must wait while finalization blocks"
+            )
+            sdk.pending.allow_finish.set()
+            if not bounded_shutdown:
+                assert sdk.active.rows.get(timeout=_WAIT) == (
+                    None,
+                    {"m9": 9},
+                ), "Dispatch must resume after detach completes"
+                host.shutdown()
+            worker = sdk.calls[0][1]
+            worker.join(_WAIT)
+            assert not worker.is_alive(), "Shutdown must stop the shared worker"
+            assert sorted(
+                call.args[0].name for call in close.call_args_list
+            ) == [
+                first.name,
+                second.name,
+            ], "Each handler must be closed exactly once"
     finally:
         sdk.release()
-        if closing.ident is None:
-            host.shutdown()
-        else:
-            closing.join(_WAIT)
-        close_spy.stop()
-    assert not closing.is_alive(), "Shutdown must finish after W&B unblocks"
-    expected = [first.name, second.name] if attach_second else [first.name]
-    assert sorted(
-        call.args[0].name for call in observed.call_args_list
-    ) == sorted(expected), (
-        "Shutdown must close each attached or detached handler exactly once"
-    )
-    assert sdk.active.finishes == int(attach_second), (
-        "Shutdown must also finish attached runs when present"
-    )
-
-
-class _ObserveShutdown:
-    """Signal when host shutdown has drained ingress."""
-
-    def __init__(
-        self,
-        shutdown: Callable[[float | None], None],
-        drained: threading.Event,
-    ) -> None:
-        """Capture the bus shutdown callback and its entry signal.
-
-        Args:
-            shutdown: Bus operation to wrap.
-            drained: Signal that transport has reached bus shutdown.
-        """
-        self.shutdown = shutdown
-        self.drained = drained
-
-    def __call__(self, timeout: float | None = None) -> None:
-        """Signal that ingress is drained and invoke bus shutdown.
-
-        Args:
-            timeout: Shutdown timeout forwarded to the bus.
-        """
-        self.drained.set()
-        self.shutdown(timeout)
-
-
-def test_hosted_reinit_is_validated() -> None:
-    """Reject hosted reinit modes that can reuse another run."""
-    with pytest.raises(ValueError, match="Hosted W&B requires"):
-        gg.attach(WandBHandler(reinit="return_previous"))
+        host.shutdown()
 
 
 def test_failed_init_does_not_retry_or_block_other_scopes(
@@ -391,29 +382,25 @@ def test_bounded_shutdown_allows_late_wandb_cleanup(
     )
 
 
-def test_scope_closed_before_attachment_keeps_wandb_lazy(
+def test_scope_close_before_attachment_is_ignored(
     tmp_path: Path, sdk: _SDK
 ) -> None:
-    """Remember an early closure without constructing the W&B integration."""
+    """Leave W&B lazy and accept the scope after a handler attaches."""
     host = LocalTransport(str(tmp_path / "host.sock"))
     try:
-        host.finish_scope("train.pending")
-        host.emit_sync(_metric("train.pending", 1))
+        host.finish_scope("train.active")
+        host.emit_sync(_metric("train.active", 1))
         assert host._bus._wandb_lifecycle is None, (
-            "A host with no W&B handlers must not construct its integration"
+            "A close request alone must not create a W&B integration"
         )
         host.attach([WandBHandler().to_dict()], ["train"])
-        host.emit_sync(_metric("train.pending", 2))
-        host.emit_sync(_metric("train.active", 3))
-        assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m3": 3}), (
-            "The first attachment must accept events for an open scope"
+        host.emit_sync(_metric("train.active", 2))
+        assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m2": 2}), (
+            "A W&B handler must accept a scope closed before attachment"
         )
     finally:
         sdk.release()
         host.shutdown()
-    assert [scope for scope, _ in sdk.calls] == ["train.active"], (
-        "The first W&B attachment must honor existing scope closures"
-    )
 
 
 def test_pending_wandb_events_snapshot_mutable_data(

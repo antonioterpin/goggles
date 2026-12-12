@@ -933,7 +933,6 @@ class EventBus:
         self._lock = threading.RLock()
         self._host_dispatch: Callable[[Callable[[], None]], None] | None = None
         self._wandb_lifecycle: _WandBLifecycle | None = None
-        self._pending_scope_closures: set[str] = set()
 
     def _set_host_dispatch(
         self, dispatch: Callable[[Callable[[], None]], None]
@@ -953,8 +952,6 @@ class EventBus:
         """
         if self._wandb_lifecycle is not None:
             self._wandb_lifecycle.finish_scope(scope)
-        elif self._host_dispatch is not None and WandBHandler is not None:
-            self._pending_scope_closures.add(scope)
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Close each registered handler and the hosted W&B integration.
@@ -1054,23 +1051,22 @@ class EventBus:
 
         Args:
             handler: Reconstructed handler selected for registration.
+
+        Raises:
+            ValueError: If a W&B handler is attached without a host scheduler.
         """
-        dispatch = self._host_dispatch
-        if (
-            dispatch is not None
-            and WandBHandler is not None
-            and isinstance(handler, WandBHandler)
-        ):
+        if WandBHandler is not None and isinstance(handler, WandBHandler):
+            dispatch = self._host_dispatch
+            if dispatch is None:
+                raise ValueError("Attach W&B handlers with goggles.attach().")
             self._wandb_lifecycle = handler._bind_lifecycle(
-                dispatch, self._wandb_lifecycle, self._pending_scope_closures
+                dispatch, self._wandb_lifecycle
             )
-            self._pending_scope_closures.clear()
 
     def detach(self, handler_name: str, scope: str) -> None:
         """Detach a handler from the given scope.
 
-        Removing the last route closes the handler. Managed W&B handlers
-        hand off finalization and leave pending initialization to replay.
+        Removing the last route closes the handler before dispatch resumes.
 
         Args:
             handler_name: The name of the handler to detach.
@@ -1097,13 +1093,6 @@ class EventBus:
                 handler = self.handlers.pop(handler_name, None)
                 if handler is not None:
                     close = handler.close
-                lifecycle = self._wandb_lifecycle
-                if (
-                    lifecycle is not None
-                    and WandBHandler is not None
-                    and isinstance(handler, WandBHandler)
-                ):
-                    close = lifecycle.detach(handler)
         if close is not None:
             self._close_handler_safely(handler_name, close)
 
@@ -1177,15 +1166,11 @@ def get_bus() -> Transport:
 def attach(handler: Handler, scopes: list[str] | None = None) -> None:
     """Attach a handler to the global transport under the specified scopes.
 
-    Hosted W&B handlers require `reinit="create_new"`.
-
     Args:
         handler: The handler to attach.
         scopes: The scopes under which to attach.
 
     """
-    if WandBHandler is not None and isinstance(handler, WandBHandler):
-        handler._validate_hosted_reinit()
     if scopes is None:
         scopes = ["global"]
     bus = get_bus()

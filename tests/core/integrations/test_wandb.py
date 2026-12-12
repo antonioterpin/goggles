@@ -8,10 +8,9 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -84,30 +83,80 @@ def mock_wandb(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 
 
 def make_event(
-    kind="metric",
-    scope="global",
-    payload=None,
+    kind: gg.Kind = "metric",
+    scope: str = "global",
+    payload: Any = None,
     step: int | None = 0,
-):
-    return SimpleNamespace(kind=kind, scope=scope, payload=payload, step=step)
+    extra: dict[str, Any] | None = None,
+) -> gg.Event:
+    """Build a scoped event for hosted and writer tests.
+
+    Args:
+        kind: Event kind to dispatch.
+        scope: Routing scope.
+        payload: Metric or media data.
+        step: History step or None for auto-increment.
+        extra: Routing and W&B metadata.
+
+    Returns:
+        Event with a fixed source location.
+    """
+    return gg.Event(kind, scope, payload, "test", 1, step=step, extra=extra)
 
 
-@pytest.mark.parametrize(
-    "reinit", ["finish_previous", "return_previous", "create_new", "default"]
-)
-def test_open_is_noop(mock_wandb, reinit):
-    handler = WandBHandler(
-        project="proj", entity="ent", run_name="name", reinit=reinit
-    )
-    handler.open()
-    mock_wandb.init.assert_not_called()
+@pytest.fixture
+def host(tmp_path: Path) -> Iterator[LocalTransport]:
+    """Provide a local transport and close it after the test.
+
+    Args:
+        tmp_path: Temporary directory for the transport endpoint.
+
+    Yields:
+        Host transport with its drain thread running.
+    """
+    transport = LocalTransport(str(tmp_path / "host.sock"))
+    try:
+        yield transport
+    finally:
+        transport.shutdown()
 
 
-def test_open_idempotent(mock_wandb):
-    handler = WandBHandler(project="p")
-    handler.open()
-    handler.open()
-    mock_wandb.init.assert_not_called()
+def _emit_hosted(
+    host: LocalTransport, handler: WandBHandler, event: gg.Event
+) -> None:
+    """Attach, dispatch an event, and wait for initialization and finish.
+
+    Args:
+        host: Transport hosting the handler.
+        handler: Handler configuration to attach.
+        event: Event to emit through the host.
+    """
+    host.attach([handler.to_dict()], [event.scope])
+    host.emit_sync(event)
+    host.shutdown()
+
+
+def _write_event(
+    handler: WandBHandler, run: MagicMock, event: gg.Event
+) -> None:
+    """Exercise the writer with a run already available for history flushing.
+
+    Args:
+        handler: Handler that owns history batching.
+        run: Mock of the initialized SDK run.
+        event: Event passed to the writer.
+    """
+    handler._runs[event.scope] = run
+    handler._write(run, event)
+
+
+def test_wandb_requires_host_attachment() -> None:
+    """Reject unhosted attachment and writes with a clear migration path."""
+    handler = WandBHandler()
+    with pytest.raises(ValueError, match=r"goggles\.attach"):
+        gg.EventBus().attach([handler.to_dict()], ["global"])
+    with pytest.raises(RuntimeError, match=r"goggles\.attach"):
+        handler.handle(make_event(payload={"loss": 1}))
 
 
 def test_can_handle_supported_kinds():
@@ -131,16 +180,16 @@ def test_handle_metric_raises_if_not_mapping(mock_wandb):
     h = WandBHandler()
     event = make_event(kind="metric", payload=[1, 2])
     with pytest.raises(ValueError):
-        h.handle(event)
+        _write_event(h, mock_wandb.init.return_value, event)
 
 
 def test_handle_unsupported_kind_warns(mock_wandb):
     h = WandBHandler()
-    event = make_event(kind="nonsense", payload={})
+    event = make_event(kind=cast(gg.Kind, "nonsense"), payload={})
 
     messages, collector = _capture_logger_messages(h._logger)
     try:
-        h.handle(event)
+        _write_event(h, mock_wandb.init.return_value, event)
     finally:
         h._logger.removeHandler(collector)
     assert any("unsupported" in msg.lower() for msg in messages), (
@@ -148,10 +197,12 @@ def test_handle_unsupported_kind_warns(mock_wandb):
     )
 
 
-def test_get_or_create_run_creates_new(mock_wandb: MagicMock) -> None:
-    """Create and cache a scoped run with monitoring disabled by default."""
+def test_hosted_run_creates_new(
+    host: LocalTransport, mock_wandb: MagicMock
+) -> None:
+    """Create a scoped run with monitoring disabled and forward its event."""
     h = WandBHandler(project="proj", entity="ent", run_name="base")
-    run = h._get_or_create_run("scope1", extra_config={})
+    _emit_hosted(host, h, make_event(scope="scope1", payload={"loss": 1}))
     mock_wandb.init.assert_called_once_with(
         project="proj",
         entity="ent",
@@ -162,15 +213,18 @@ def test_get_or_create_run_creates_new(mock_wandb: MagicMock) -> None:
         reinit="create_new",
         settings={"console": "off", "x_disable_stats": True},
     )
-    assert h._runs["scope1"] == run, (
-        "Run should be cached under the given scope"
+    mock_wandb.init.return_value.log.assert_called_once_with(
+        {"loss": 1}, step=0
     )
 
 
-def test_get_or_create_run_forwards_group_and_tags(mock_wandb):
+def test_hosted_run_forwards_group_and_tags(
+    host: LocalTransport, mock_wandb: MagicMock
+) -> None:
     """``group`` and ``tags`` from __init__ reach the wandb.init call.
 
     Args:
+        host: Transport hosting the W&B handler.
         mock_wandb: Patched ``wandb`` module fixture.
     """
     h = WandBHandler(
@@ -179,7 +233,7 @@ def test_get_or_create_run_forwards_group_and_tags(mock_wandb):
         group="cohort-a",
         tags=("baseline", "ablation"),
     )
-    h._get_or_create_run("global", extra_config={})
+    _emit_hosted(host, h, make_event(payload={"loss": 1}))
 
     init_kwargs = mock_wandb.init.call_args.kwargs
     assert init_kwargs["group"] == "cohort-a", (
@@ -190,24 +244,30 @@ def test_get_or_create_run_forwards_group_and_tags(mock_wandb):
     )
 
 
-def test_get_or_create_run_omits_tags_when_unset(mock_wandb):
+def test_hosted_run_omits_tags_when_unset(
+    host: LocalTransport, mock_wandb: MagicMock
+) -> None:
     """``tags`` defaults to None — not an empty list — at the wandb.init call.
 
     Lets callers/W&B distinguish "no tags configured" from "explicitly empty".
 
     Args:
+        host: Transport hosting the W&B handler.
         mock_wandb: Patched ``wandb`` module fixture.
     """
     h = WandBHandler(project="proj", run_name="base")
-    h._get_or_create_run("global", extra_config={})
+    _emit_hosted(host, h, make_event(payload={"loss": 1}))
 
     assert mock_wandb.init.call_args.kwargs["tags"] is None
 
 
-def test_tags_roundtrip_through_to_dict(mock_wandb):
+def test_tags_roundtrip_through_to_dict(
+    host: LocalTransport, mock_wandb: MagicMock
+) -> None:
     """``group`` and ``tags`` survive to_dict/from_dict serialization.
 
     Args:
+        host: Transport hosting the W&B handler.
         mock_wandb: Patched ``wandb`` module fixture.
     """
     h = WandBHandler(
@@ -221,7 +281,7 @@ def test_tags_roundtrip_through_to_dict(mock_wandb):
     assert serialized["tags"] == ["baseline"]
 
     restored = WandBHandler.from_dict(serialized)
-    restored._get_or_create_run("global", extra_config={})
+    _emit_hosted(host, restored, make_event(payload={"loss": 1}))
     init_kwargs = mock_wandb.init.call_args.kwargs
     assert init_kwargs["group"] == "cohort-a"
     assert list(init_kwargs["tags"]) == ["baseline"]
@@ -243,6 +303,7 @@ def test_tags_must_be_sequence_of_strings(mock_wandb):
 
 
 def test_wandb_init_kwargs_forwarded_on_first_event(
+    host: LocalTransport,
     mock_wandb: MagicMock,
 ) -> None:
     """Forward SDK options and apply monitoring defaults on the first event."""
@@ -262,7 +323,7 @@ def test_wandb_init_kwargs_forwarded_on_first_event(
     )
     event = make_event(payload={"loss": 1.0})
 
-    h.handle(event)
+    _emit_hosted(host, h, event)
 
     mock_wandb.init.assert_called_once_with(
         project="proj",
@@ -287,9 +348,12 @@ def test_wandb_init_kwargs_reserved_key_raises(mock_wandb):
         WandBHandler(wandb_init_kwargs={"project": "override"})
     with pytest.raises(ValueError, match=r"handler-owned.*tags"):
         WandBHandler(wandb_init_kwargs={"tags": ["x"]})
+    with pytest.raises(ValueError, match=r"handler-owned.*reinit"):
+        WandBHandler(wandb_init_kwargs={"reinit": "create_new"})
 
 
 def test_wandb_init_kwargs_roundtrip_serialization(
+    host: LocalTransport,
     mock_wandb: MagicMock,
 ) -> None:
     """Preserve SDK options across serialization and lazy initialization."""
@@ -299,6 +363,9 @@ def test_wandb_init_kwargs_roundtrip_serialization(
     serialized = h.to_dict()
     rebuilt = WandBHandler.from_dict(serialized)
 
+    assert "reinit" not in serialized["data"], (
+        "Handler configuration must omit the SDK-owned reinit option"
+    )
     assert serialized["data"]["wandb_init_kwargs"] == init_kwargs, (
         "Serialization should retain the handler's SDK options"
     )
@@ -307,7 +374,7 @@ def test_wandb_init_kwargs_roundtrip_serialization(
     )
 
     event = make_event(payload={"loss": 1.0})
-    rebuilt.handle(event)
+    _emit_hosted(host, rebuilt, event)
 
     mock_wandb.init.assert_called_once_with(
         project="proj",
@@ -397,6 +464,7 @@ gg.finish()
 
 
 def test_scope_monitoring_preserves_other_settings(
+    host: LocalTransport,
     mock_wandb: MagicMock,
 ) -> None:
     """Apply opt-ins without changing unrelated settings or the input object."""
@@ -409,7 +477,9 @@ def test_scope_monitoring_preserves_other_settings(
         system_metrics_scopes=("summary",),
     )
 
-    handler.handle(make_event(scope="summary", payload={"loss": 0.5}))
+    _emit_hosted(
+        host, handler, make_event(scope="summary", payload={"loss": 0.5})
+    )
 
     applied = mock_wandb.init.call_args.kwargs["settings"]
     assert applied.code_dir == ".", "Run creation should preserve code_dir"
@@ -426,12 +496,13 @@ def test_scope_monitoring_preserves_other_settings(
 
 
 def test_legacy_handler_spec_defaults_to_no_monitoring(
+    host: LocalTransport,
     mock_wandb: MagicMock,
 ) -> None:
     """Disable monitoring when a serialized handler omits the scope lists."""
     handler = WandBHandler.from_dict({"data": {"project": "proj"}})
 
-    handler.handle(make_event(payload={"loss": 0.5}))
+    _emit_hosted(host, handler, make_event(payload={"loss": 0.5}))
 
     assert mock_wandb.init.call_args.kwargs["settings"] == {
         "console": "off",
@@ -521,20 +592,21 @@ def test_from_dict_without_name_uses_default(mock_wandb):
     )
 
 
-def test_distinct_names_coexist_on_bus(mock_wandb):
+def test_distinct_names_coexist_on_bus(host: LocalTransport) -> None:
     """Two W&B handlers with distinct names both register on a bus.
 
     The bus dedups handlers by name, so identically named handlers
     would collapse into a single registration.
 
     Args:
-        mock_wandb: Patched ``wandb`` module fixture.
+        host: Transport hosting both W&B handlers.
     """
-    bus = gg.EventBus()
     train = WandBHandler(project="train", name="wandb.train")
     evaluation = WandBHandler(project="eval", name="wandb.eval")
 
-    bus.attach([train.to_dict(), evaluation.to_dict()], scopes=["global"])
+    host.attach([train.to_dict(), evaluation.to_dict()], scopes=["global"])
+    host.emit_sync(make_event(kind="log"))
+    bus = host._bus
 
     assert set(bus.handlers) == {"wandb.train", "wandb.eval"}, (
         "Both distinctly named handlers must register on the bus"
@@ -555,7 +627,7 @@ def test_handle_artifact_uploads_file(mock_wandb, tmp_path):
     artifact_file.write_bytes(b"dummy")
 
     h = WandBHandler(project="proj")
-    event = SimpleNamespace(
+    event = make_event(
         kind="artifact",
         scope="global",
         payload={
@@ -567,7 +639,7 @@ def test_handle_artifact_uploads_file(mock_wandb, tmp_path):
         extra={},
     )
 
-    h.handle(event)
+    _write_event(h, mock_wandb.init.return_value, event)
 
     mock_wandb.Artifact.assert_called_once_with(
         name="random_artifact", type="misc", metadata={}
@@ -582,7 +654,7 @@ def test_handle_artifact_uploads_file(mock_wandb, tmp_path):
 
 def test_handle_artifact_non_mapping_warns(mock_wandb):
     h = WandBHandler(project="proj")
-    event = SimpleNamespace(
+    event = make_event(
         kind="artifact",
         scope="global",
         payload=np.zeros((4, 4)),
@@ -592,7 +664,7 @@ def test_handle_artifact_non_mapping_warns(mock_wandb):
 
     messages, collector = _capture_logger_messages(h._logger)
     try:
-        h.handle(event)
+        _write_event(h, mock_wandb.init.return_value, event)
     finally:
         h._logger.removeHandler(collector)
 
@@ -616,7 +688,7 @@ def test_handle_artifact_uploads_directory(mock_wandb, tmp_path):
     (ckpt_dir / "opt_state.msgpack").write_bytes(b"opt")
 
     h = WandBHandler(project="proj")
-    event = SimpleNamespace(
+    event = make_event(
         kind="artifact",
         scope="global",
         payload={
@@ -628,7 +700,7 @@ def test_handle_artifact_uploads_directory(mock_wandb, tmp_path):
         extra={},
     )
 
-    h.handle(event)
+    _write_event(h, mock_wandb.init.return_value, event)
 
     mock_wandb.Artifact.assert_called_once_with(
         name="model_checkpoint", type="checkpoint", metadata={}
@@ -651,7 +723,7 @@ def test_handle_artifact_forwards_aliases(mock_wandb, tmp_path):
     artifact_file.write_bytes(b"x")
 
     h = WandBHandler(project="proj")
-    event = SimpleNamespace(
+    event = make_event(
         kind="artifact",
         scope="global",
         payload={
@@ -664,7 +736,7 @@ def test_handle_artifact_forwards_aliases(mock_wandb, tmp_path):
         extra={},
     )
 
-    h.handle(event)
+    _write_event(h, mock_wandb.init.return_value, event)
 
     mock_wandb.init.return_value.log_artifact.assert_called_once_with(
         mock_wandb.Artifact.return_value, aliases=["best", "step-42"]
@@ -696,7 +768,7 @@ def test_handle_artifact_invalid_aliases_warn_and_drop(
     artifact_file.write_bytes(b"x")
 
     h = WandBHandler(project="proj")
-    event = SimpleNamespace(
+    event = make_event(
         kind="artifact",
         scope="global",
         payload={
@@ -711,7 +783,7 @@ def test_handle_artifact_invalid_aliases_warn_and_drop(
 
     messages, collector = _capture_logger_messages(h._logger)
     try:
-        h.handle(event)
+        _write_event(h, mock_wandb.init.return_value, event)
     finally:
         h._logger.removeHandler(collector)
 
@@ -732,7 +804,7 @@ def test_handle_artifact_missing_path_warns(mock_wandb, tmp_path):
     """
     missing = tmp_path / "does_not_exist"
     h = WandBHandler(project="proj")
-    event = SimpleNamespace(
+    event = make_event(
         kind="artifact",
         scope="global",
         payload={
@@ -746,7 +818,7 @@ def test_handle_artifact_missing_path_warns(mock_wandb, tmp_path):
 
     messages, collector = _capture_logger_messages(h._logger)
     try:
-        h.handle(event)
+        _write_event(h, mock_wandb.init.return_value, event)
     finally:
         h._logger.removeHandler(collector)
 
@@ -758,7 +830,7 @@ def test_handle_artifact_missing_path_warns(mock_wandb, tmp_path):
 
 def test_handle_vector_field_logs_image(mock_wandb, monkeypatch):
     h = WandBHandler(project="proj")
-    event = SimpleNamespace(
+    event = make_event(
         kind="vector_field",
         scope="global",
         payload=np.zeros((16, 16, 2), dtype=np.float32),
@@ -777,9 +849,9 @@ def test_handle_vector_field_logs_image(mock_wandb, monkeypatch):
         wandb_module, "create_numpy_vector_field_visualization", render_mock
     )
 
-    h.handle(event)
+    _write_event(h, mock_wandb.init.return_value, event)
     # Same-step events are buffered until a step change or close(); flush.
-    h.close()
+    h._flush_pending("global")
 
     run = mock_wandb.init.return_value
     render_mock.assert_called_once_with(
@@ -805,7 +877,7 @@ def test_handle_vector_field_logs_image(mock_wandb, monkeypatch):
 def test_handle_trajectories_logs_plotly(mock_wandb, monkeypatch, dim):
     h = WandBHandler(project="proj")
     payload = np.random.randn(4, 8, dim).astype(np.float32)
-    event = SimpleNamespace(
+    event = make_event(
         kind="trajectories",
         scope="global",
         payload=payload,
@@ -819,9 +891,9 @@ def test_handle_trajectories_logs_plotly(mock_wandb, monkeypatch, dim):
         wandb_module, "create_plotly_trajectories_figure", render_mock
     )
 
-    h.handle(event)
+    _write_event(h, mock_wandb.init.return_value, event)
     # Same-step events are buffered until a step change or close(); flush.
-    h.close()
+    h._flush_pending("global")
 
     render_mock.assert_called_once()
     np.testing.assert_array_equal(render_mock.call_args[0][0], payload)
@@ -838,7 +910,7 @@ def test_handle_trajectories_bad_payload_warns(mock_wandb, monkeypatch):
     h = WandBHandler(project="proj")
     # 2D array — not (N, L, dim) — renderer will raise
     payload = np.zeros((3, 4), dtype=np.float32)
-    event = SimpleNamespace(
+    event = make_event(
         kind="trajectories",
         scope="global",
         payload=payload,
@@ -848,7 +920,7 @@ def test_handle_trajectories_bad_payload_warns(mock_wandb, monkeypatch):
 
     messages, collector = _capture_logger_messages(h._logger)
     try:
-        h.handle(event)
+        _write_event(h, mock_wandb.init.return_value, event)
     finally:
         h._logger.removeHandler(collector)
 
@@ -858,7 +930,7 @@ def test_handle_trajectories_bad_payload_warns(mock_wandb, monkeypatch):
 
 def test_handle_vector_field_unknown_mode_warns_and_skips(mock_wandb):
     h = WandBHandler(project="proj")
-    event = SimpleNamespace(
+    event = make_event(
         kind="vector_field",
         scope="global",
         payload=np.zeros((16, 16, 2), dtype=np.float32),
@@ -868,7 +940,7 @@ def test_handle_vector_field_unknown_mode_warns_and_skips(mock_wandb):
 
     messages, collector = _capture_logger_messages(h._logger)
     try:
-        h.handle(event)
+        _write_event(h, mock_wandb.init.return_value, event)
     finally:
         h._logger.removeHandler(collector)
 
@@ -967,14 +1039,14 @@ def test_handle_does_not_mutate_event_extra(mock_wandb, kind, payload):
         "tag": "viz",
     }
     snapshot = dict(extra)
-    event = SimpleNamespace(
+    event = make_event(
         kind=kind,
         scope="global",
         payload=payload,
         step=0,
         extra=extra,
     )
-    h.handle(event)
+    _write_event(h, mock_wandb.init.return_value, event)
     assert extra == snapshot, (
         f"Handler mutated event.extra for kind={kind!r}: "
         f"before={snapshot}, after={extra}"
@@ -997,19 +1069,19 @@ def test_prepare_video_channels_first_grayscale_repeated():
 def test_handle_drops_backward_step_with_warning(mock_wandb):
     """Backward step within a scope is dropped before any wandb call."""
     h = WandBHandler(project="proj")
+    run = mock_wandb.init.return_value
     e1 = make_event(kind="metric", payload={"loss": 1.0}, step=10)
     e2 = make_event(kind="metric", payload={"loss": 0.9}, step=5)
 
     messages, collector = _capture_logger_messages(h._logger)
     try:
-        h.handle(e1)
-        h.handle(e2)
+        _write_event(h, run, e1)
+        _write_event(h, run, e2)
         # Flush the pending step=10 buffer to assert against its single commit.
-        h.close()
+        h._flush_pending("global")
     finally:
         h._logger.removeHandler(collector)
 
-    run = mock_wandb.init.return_value
     assert run.log.call_count == 1, (
         "Backward-step event must not reach run.log; "
         f"saw {run.log.call_count} calls"
@@ -1034,12 +1106,20 @@ def test_handle_allows_equal_and_forward_steps(mock_wandb):
         mock_wandb: Patched ``wandb`` module fixture.
     """
     h = WandBHandler(project="proj")
-    h.handle(make_event(kind="metric", payload={"a": 1}, step=3))
-    h.handle(make_event(kind="metric", payload={"b": 2}, step=3))  # equal
-    h.handle(make_event(kind="metric", payload={"c": 3}, step=4))  # forward
-    h.close()  # flush pending step=4
-
     run = mock_wandb.init.return_value
+    _write_event(h, run, make_event(kind="metric", payload={"a": 1}, step=3))
+    _write_event(
+        h,
+        run,
+        make_event(kind="metric", payload={"b": 2}, step=3),
+    )  # equal
+    _write_event(
+        h,
+        run,
+        make_event(kind="metric", payload={"c": 3}, step=4),
+    )  # forward
+    h._flush_pending("global")  # flush pending step=4
+
     assert run.log.call_count == 2, (
         f"Expected 2 wandb.log calls (one per step); saw {run.log.call_count}"
     )
@@ -1055,16 +1135,23 @@ def test_handle_allows_equal_and_forward_steps(mock_wandb):
 def test_handle_tracks_step_per_scope(mock_wandb):
     """Step monotonicity is tracked per scope, not globally."""
     h = WandBHandler(project="proj")
-    h.handle(
-        make_event(kind="metric", payload={"x": 1}, scope="train", step=10)
+    run = mock_wandb.init.return_value
+    _write_event(
+        h,
+        run,
+        make_event(kind="metric", payload={"x": 1}, scope="train", step=10),
     )
     # Lower step on a different scope must still be forwarded.
-    h.handle(make_event(kind="metric", payload={"x": 2}, scope="eval", step=1))
-    h.close()  # flush both per-scope buffers
+    _write_event(
+        h,
+        run,
+        make_event(kind="metric", payload={"x": 2}, scope="eval", step=1),
+    )
+    h._flush_pending("train")
+    h._flush_pending("eval")
 
     # mock_wandb.init returns the same MagicMock for every scope, so both
     # scopes share the same .log mock; assert on total calls instead.
-    run = mock_wandb.init.return_value
     assert run.log.call_count == 2, (
         f"both scopes' events should have been forwarded; "
         f"saw {run.log.call_count} log calls"
@@ -1074,11 +1161,11 @@ def test_handle_tracks_step_per_scope(mock_wandb):
 def test_handle_does_not_guard_when_step_is_none(mock_wandb):
     """Events with step=None never trip the guard, even after a regression."""
     h = WandBHandler(project="proj")
-    h.handle(make_event(kind="metric", payload={"a": 1}, step=10))
-    # step=None must not be flagged.
-    h.handle(make_event(kind="metric", payload={"b": 2}, step=None))
-
     run = mock_wandb.init.return_value
+    _write_event(h, run, make_event(kind="metric", payload={"a": 1}, step=10))
+    # step=None must not be flagged.
+    _write_event(h, run, make_event(kind="metric", payload={"b": 2}, step=None))
+
     assert run.log.call_count == 2, (
         f"step=None must not be dropped; saw {run.log.call_count} calls"
     )
@@ -1089,17 +1176,22 @@ def test_handle_artifact_bypasses_step_guard(mock_wandb, tmp_path):
     artifact_file = tmp_path / "a.npy"
     artifact_file.write_bytes(b"x")
     h = WandBHandler(project="proj")
+    run = mock_wandb.init.return_value
     # Establish a high-water mark on this scope.
-    h.handle(make_event(kind="metric", payload={"loss": 1.0}, step=100))
+    _write_event(
+        h,
+        run,
+        make_event(kind="metric", payload={"loss": 1.0}, step=100),
+    )
 
-    artifact_event = SimpleNamespace(
+    artifact_event = make_event(
         kind="artifact",
         scope="global",
         payload={"path": str(artifact_file), "name": "a", "type": "misc"},
         step=0,  # would be a regression for non-artifact events
         extra={},
     )
-    h.handle(artifact_event)
+    _write_event(h, run, artifact_event)
 
     # mock.assert_called_once() raises with its own diagnostic on failure;
     # this asserts the artifact was uploaded despite step < scope max.
@@ -1125,33 +1217,45 @@ def test_same_step_events_batch_into_single_log_call(
         mock_wandb: Patched ``wandb`` module fixture.
     """
     h = WandBHandler(project="p")
+    run = mock_wandb.init.return_value
     img1 = np.zeros((4, 4, 3), dtype=np.uint8)
     img2 = np.zeros((4, 4, 4), dtype=np.uint8)
-    h.handle(
-        SimpleNamespace(
+    _write_event(
+        h,
+        run,
+        make_event(
             kind="image",
             scope="global",
             payload=img1,
             step=100,
             extra={"name": "RGB"},
-        )
+        ),
     )
-    h.handle(
-        SimpleNamespace(
+    _write_event(
+        h,
+        run,
+        make_event(
             kind="image",
             scope="global",
             payload=img2,
             step=100,
             extra={"name": "RGBA"},
-        )
+        ),
     )
-    h.handle(make_event(kind="metric", payload={"acc": 0.9}, step=100))
+    _write_event(
+        h,
+        run,
+        make_event(kind="metric", payload={"acc": 0.9}, step=100),
+    )
 
-    run = mock_wandb.init.return_value
     run.log.assert_not_called()  # all three are buffered at step=100
 
     # Step change forces a single batched commit for the previous step.
-    h.handle(make_event(kind="metric", payload={"acc": 0.95}, step=101))
+    _write_event(
+        h,
+        run,
+        make_event(kind="metric", payload={"acc": 0.95}, step=101),
+    )
     assert run.log.call_count == 1, (
         "Same-step events must batch into ONE run.log call"
     )
@@ -1163,18 +1267,18 @@ def test_same_step_events_batch_into_single_log_call(
     )
 
 
-def test_close_flushes_pending_buffer(mock_wandb: MagicMock) -> None:
+def test_close_flushes_pending_buffer(
+    host: LocalTransport, mock_wandb: MagicMock
+) -> None:
     """``close()`` flushes the pending step before finishing the run.
 
     Args:
+        host: Transport hosting the W&B handler.
         mock_wandb: Patched ``wandb`` module fixture.
     """
     h = WandBHandler(project="p")
-    h.handle(make_event(kind="metric", payload={"loss": 0.1}, step=42))
+    _emit_hosted(host, h, make_event(payload={"loss": 0.1}, step=42))
     run = mock_wandb.init.return_value
-    run.log.assert_not_called()  # buffered, not yet committed
-
-    h.close()
     run.log.assert_called_once_with({"loss": 0.1}, step=42)
     run.finish.assert_called()
 
@@ -1226,16 +1330,18 @@ def test_metric_nested_extra_logged_as_flat_axis(
 ) -> None:
     """A nested ``custom_step`` extra reaches ``run.log`` as a flat key."""
     h = WandBHandler(project="p")
-    h.handle(
-        SimpleNamespace(
+    _write_event(
+        h,
+        mock_wandb.init.return_value,
+        make_event(
             kind="metric",
             scope="global",
             payload={"loss": 0.5},
             step=10,
             extra={"custom_step": {"time": 1.5}},
-        )
+        ),
     )
-    h.close()
+    h._flush_pending("global")
     mock_wandb.init.return_value.log.assert_called_once_with(
         {"loss": 0.5, "custom_step.time": 1.5}, step=10
     )
@@ -1246,16 +1352,18 @@ def test_media_nested_extra_logged_as_flat_axis(
 ) -> None:
     """Media events flatten nested extras too (no nested object key)."""
     h = WandBHandler(project="p")
-    h.handle(
-        SimpleNamespace(
+    _write_event(
+        h,
+        mock_wandb.init.return_value,
+        make_event(
             kind="image",
             scope="global",
             payload=np.zeros((4, 4, 3), dtype=np.uint8),
             step=5,
             extra={"name": "img", "custom_step": {"time": 2.0}},
-        )
+        ),
     )
-    h.close()
+    h._flush_pending("global")
     logged = mock_wandb.init.return_value.log.call_args.args[0]
     assert logged["custom_step.time"] == 2.0
     assert "custom_step" not in logged
@@ -1274,11 +1382,11 @@ def test_step_none_bypasses_buffer_to_preserve_autoincrement(
         mock_wandb: Patched ``wandb`` module fixture.
     """
     h = WandBHandler(project="p")
-    h.handle(make_event(kind="metric", payload={"a": 1}, step=5))
-    h.handle(make_event(kind="metric", payload={"b": 2}, step=None))
-    h.handle(make_event(kind="metric", payload={"c": 3}, step=None))
-
     run = mock_wandb.init.return_value
+    _write_event(h, run, make_event(kind="metric", payload={"a": 1}, step=5))
+    _write_event(h, run, make_event(kind="metric", payload={"b": 2}, step=None))
+    _write_event(h, run, make_event(kind="metric", payload={"c": 3}, step=None))
+
     # 1 flush of step=5 + 2 immediate step-less commits == 3 calls.
     assert run.log.call_count == 3
     seen = [(c.args[0], c.kwargs.get("step")) for c in run.log.call_args_list]
@@ -1304,6 +1412,7 @@ def test_step_none_bypasses_buffer_to_preserve_autoincrement(
     ),
 )
 def test_example_04_logs_all_keys_at_step_100_offline(
+    host: LocalTransport,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1314,6 +1423,7 @@ def test_example_04_logs_all_keys_at_step_100_offline(
     asserts every same-step key lands in the row at ``_step=100``.
 
     Args:
+        host: Transport hosting the offline W&B handler.
         tmp_path: Per-test temporary directory used as ``WANDB_DIR``.
         monkeypatch: pytest fixture for setting wandb env vars.
     """
@@ -1322,15 +1432,16 @@ def test_example_04_logs_all_keys_at_step_100_offline(
     monkeypatch.setenv("WANDB_SILENT", "true")
 
     h = WandBHandler(project="goggles_example_04_test", run_name="t")
+    host.attach([h.to_dict()], ["global"])
 
     rgb = np.random.randint(0, 255, (8, 8, 3), dtype=np.uint8)
     rgba = np.random.randint(0, 255, (8, 8, 4), dtype=np.uint8)
     vid = np.random.randint(0, 255, (4, 3, 8, 8), dtype=np.uint8)
 
     for i in range(3):
-        h.handle(make_event(kind="metric", payload={"acc": i}, step=i))
-    h.handle(
-        SimpleNamespace(
+        host.emit(make_event(kind="metric", payload={"acc": i}, step=i))
+    host.emit(
+        make_event(
             kind="image",
             scope="global",
             payload=rgb,
@@ -1338,8 +1449,8 @@ def test_example_04_logs_all_keys_at_step_100_offline(
             extra={"name": "Random image"},
         )
     )
-    h.handle(
-        SimpleNamespace(
+    host.emit(
+        make_event(
             kind="image",
             scope="global",
             payload=rgba,
@@ -1347,8 +1458,8 @@ def test_example_04_logs_all_keys_at_step_100_offline(
             extra={"name": "Random RGBA image"},
         )
     )
-    h.handle(
-        SimpleNamespace(
+    host.emit(
+        make_event(
             kind="video",
             scope="global",
             payload=vid,
@@ -1356,8 +1467,8 @@ def test_example_04_logs_all_keys_at_step_100_offline(
             extra={"name": "Random Video", "fps": 5, "format": "mp4"},
         )
     )
-    h.handle(make_event(kind="metric", payload={"next": 1}, step=101))
-    h.close()
+    host.emit(make_event(kind="metric", payload={"next": 1}, step=101))
+    host.shutdown()
 
     matches = [
         p

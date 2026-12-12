@@ -147,12 +147,18 @@ as the producer's events. The host forwards earlier W&B events and flushes the
 last pending history row before finishing the run asynchronously. Later events
 for that scope are ignored by W&B for the lifetime of the host. Other handlers
 continue to receive those events. Each scope must have a single producer
-process.
+process. The host ignores scope closure requests while no W&B handler is
+attached.
 
-Hosted W&B handlers require `reinit="create_new"` and a distinct W&B run for
-each scope. Standalone `WandBHandler` instances retain synchronous behavior and
-their existing `reinit` options. A host-wide worker serializes initialization
-and finalization. It can delay other lifecycle operations while a W&B call is
-slow, while the dispatch thread continues writing to active runs. The existing
-waiting behavior of `gg.finish()` includes outstanding W&B operations when it
-waits for host shutdown.
+Use `gg.attach()` to register W&B handlers. Goggles always initializes an
+independent run for each scope using the SDK's `reinit="create_new"` so one
+scope's initialization or finalization cannot affect another scope's run.
+A host-wide worker serializes initialization and finalization while dispatch
+continues writing to active runs. Remove `reinit` from existing
+`WandBHandler(...)` calls.
+
+Detaching a handler's last route makes dispatch wait for that handler to
+flush and finish all its runs. The producer still queues `gg.detach()` in order
+with log events. Use `gg.finish_scope()` to close one scope asynchronously.
+Waiting for global `gg.finish()` includes outstanding W&B operations under
+the existing host shutdown policy.

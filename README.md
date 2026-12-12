@@ -326,7 +326,7 @@ from goggles import WandBHandler
 # the same project and group.
 logger: gg.GogglesLogger = gg.get_logger("examples.basic", with_metrics=True)
 handler = WandBHandler(
-    project="goggles_example", reinit="create_new", group="multiple_runs"
+    project="goggles_example", group="multiple_runs"
 )
 
 # In particular, we set up multiple runs in an RL training loop, with each
