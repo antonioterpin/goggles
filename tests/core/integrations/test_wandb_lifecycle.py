@@ -414,3 +414,35 @@ def test_scope_closed_before_attachment_keeps_wandb_lazy(
     assert [scope for scope, _ in sdk.calls] == ["train.active"], (
         "The first W&B attachment must honor existing scope closures"
     )
+
+
+def test_pending_wandb_events_snapshot_mutable_data(
+    tmp_path: Path, sdk: _SDK
+) -> None:
+    """Replay the data present when each event entered the W&B buffer."""
+    host = LocalTransport(str(tmp_path / "host.sock"))
+    first = {"nested": {"value": 1}}
+    second = {"samples": [2, 3]}
+    extra = {"metadata": {"label": "original"}}
+    try:
+        host.attach([WandBHandler().to_dict()], ["train"])
+        host.emit_sync(gg.Event("metric", "train.pending", first, "test", 1))
+        assert sdk.init_entered.wait(_WAIT), "First event must start gated init"
+        host.emit_sync(
+            gg.Event("metric", "train.pending", second, "test", 2, extra=extra)
+        )
+        first["nested"]["value"] = 10
+        second["samples"].append(4)
+        extra["metadata"]["label"] = "changed"
+        sdk.allow_init.set()
+        assert sdk.pending.rows.get(timeout=_WAIT) == (
+            None,
+            {"nested.value": 1},
+        ), "The first buffered event must retain its original nested payload"
+        assert sdk.pending.rows.get(timeout=_WAIT) == (
+            None,
+            {"samples": [2, 3], "metadata.label": "original"},
+        ), "Later buffered events must retain payload and metadata"
+    finally:
+        sdk.release()
+        host.shutdown()

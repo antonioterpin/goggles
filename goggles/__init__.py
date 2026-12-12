@@ -54,10 +54,7 @@ from typing import (
 from typing_extensions import Self
 
 if TYPE_CHECKING:
-    from goggles._core.integrations.wandb import (
-        _WandBLifecycle,
-        _WandBScopeClosures,
-    )
+    from goggles._core.integrations.wandb import _WandBLifecycle
     from goggles._core.transport import Transport
 
 from . import filters
@@ -936,7 +933,7 @@ class EventBus:
         self._lock = threading.RLock()
         self._host_dispatch: Callable[[Callable[[], None]], None] | None = None
         self._wandb_lifecycle: _WandBLifecycle | None = None
-        self._wandb_closures: _WandBScopeClosures | None = None
+        self._pending_scope_closures: set[str] = set()
 
     def _set_host_dispatch(
         self, dispatch: Callable[[Callable[[], None]], None]
@@ -956,13 +953,8 @@ class EventBus:
         """
         if self._wandb_lifecycle is not None:
             self._wandb_lifecycle.finish_scope(scope)
-        elif (
-            self._host_dispatch is not None
-            and _WandBScopeClosuresImpl is not None
-        ):
-            if self._wandb_closures is None:
-                self._wandb_closures = _WandBScopeClosuresImpl()
-            self._wandb_closures.record(scope)
+        elif self._host_dispatch is not None and WandBHandler is not None:
+            self._pending_scope_closures.add(scope)
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Close each registered handler and the hosted W&B integration.
@@ -1070,9 +1062,9 @@ class EventBus:
             and isinstance(handler, WandBHandler)
         ):
             self._wandb_lifecycle = handler._bind_lifecycle(
-                dispatch, self._wandb_lifecycle, self._wandb_closures
+                dispatch, self._wandb_lifecycle, self._pending_scope_closures
             )
-            self._wandb_closures = None
+            self._pending_scope_closures.clear()
 
     def detach(self, handler_name: str, scope: str) -> None:
         """Detach a handler from the given scope.
@@ -1425,12 +1417,8 @@ CRITICAL = logging.CRITICAL
 
 try:
     from ._core.integrations.wandb import WandBHandler
-    from ._core.integrations.wandb import (
-        _WandBScopeClosures as _WandBScopeClosuresImpl,
-    )
 except Exception:
     WandBHandler = None
-    _WandBScopeClosuresImpl = None
 
 __all__ = [
     "CRITICAL",
