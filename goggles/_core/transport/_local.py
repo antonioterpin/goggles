@@ -398,7 +398,7 @@ class LocalTransport:
         except Exception:
             _log.exception("Orphan-shm sweep raised; continuing")
 
-        self._bus._enable_wandb_lifecycle(self._schedule_wandb_ready)
+        self._bus._set_host_dispatch(self._schedule_host_callback)
         self._drain_thread = threading.Thread(
             target=self._drain_loop,
             daemon=True,
@@ -617,14 +617,14 @@ class LocalTransport:
         else:
             _log.warning("Unknown frame kind %d", kind)
 
-    def _schedule_wandb_ready(self, callback: Callable[[], None]) -> None:
-        """Queue init readiness while the host accepts work.
+    def _schedule_host_callback(self, callback: Callable[[], None]) -> None:
+        """Queue a handler callback while the host accepts work.
 
         The state lock orders admission against shutdown. Handler close threads
         can claim init results directly once readiness callbacks are declined.
 
         Args:
-            callback: Replay operation for the host drain thread.
+            callback: Operation for the host drain thread.
         """
         with self._state_lock:
             if self._running:

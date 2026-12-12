@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from queue import Queue
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -246,8 +246,12 @@ def test_host_sync_orders_after_scope_close(tmp_path: Path, sdk: _SDK) -> None:
     assert sdk.active.finishes == 1, "Closed run must finish exactly once"
 
 
+@pytest.mark.parametrize("attach_second", [False, True])
 def test_shutdown_replays_initializing_detached_handler(
-    tmp_path: Path, sdk: _SDK, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    sdk: _SDK,
+    monkeypatch: pytest.MonkeyPatch,
+    attach_second: bool,
 ) -> None:
     """Wait for a detached handler to replay and finish during shutdown."""
     host = LocalTransport(str(tmp_path / "host.sock"))
@@ -257,11 +261,16 @@ def test_shutdown_replays_initializing_detached_handler(
         host._bus, "shutdown", _ObserveShutdown(close_bus, drained)
     )
     closing = threading.Thread(target=host.shutdown, daemon=True)
+    close_spy = patch.object(
+        WandBHandler, "close", autospec=True, side_effect=WandBHandler.close
+    )
+    observed = close_spy.start()
     try:
         first = WandBHandler(run_name="first")
         second = WandBHandler(name="other")
         host.attach([first.to_dict()], ["train.pending"])
-        host.attach([second.to_dict()], ["train.active"])
+        if attach_second:
+            host.attach([second.to_dict()], ["train.active"])
         host.emit(_metric("train.pending", 7, step=3))
         assert sdk.init_entered.wait(_WAIT), "Detached run must be initializing"
         host.detach(first.name, "train.pending")
@@ -282,8 +291,17 @@ def test_shutdown_replays_initializing_detached_handler(
             host.shutdown()
         else:
             closing.join(_WAIT)
+        close_spy.stop()
     assert not closing.is_alive(), "Shutdown must finish after W&B unblocks"
-    assert sdk.active.finishes == 1, "Shutdown must also finish attached runs"
+    expected = [first.name, second.name] if attach_second else [first.name]
+    assert sorted(
+        call.args[0].name for call in observed.call_args_list
+    ) == sorted(expected), (
+        "Shutdown must close each attached or detached handler exactly once"
+    )
+    assert sdk.active.finishes == int(attach_second), (
+        "Shutdown must also finish attached runs when present"
+    )
 
 
 class _ObserveShutdown:
@@ -370,4 +388,29 @@ def test_bounded_shutdown_allows_late_wandb_cleanup(
     assert sdk.pending.finishes == 1, "Late cleanup must finish the run once"
     assert sdk.pending.rows.get(timeout=_WAIT) == (2, {"m1": 1}), (
         "Late cleanup must replay the event before closing"
+    )
+
+
+def test_scope_closed_before_attachment_keeps_wandb_lazy(
+    tmp_path: Path, sdk: _SDK
+) -> None:
+    """Remember an early closure without constructing the W&B integration."""
+    host = LocalTransport(str(tmp_path / "host.sock"))
+    try:
+        host.finish_scope("train.pending")
+        host.emit_sync(_metric("train.pending", 1))
+        assert host._bus._wandb_lifecycle is None, (
+            "A host with no W&B handlers must not construct its integration"
+        )
+        host.attach([WandBHandler().to_dict()], ["train"])
+        host.emit_sync(_metric("train.pending", 2))
+        host.emit_sync(_metric("train.active", 3))
+        assert sdk.active.rows.get(timeout=_WAIT) == (None, {"m3": 3}), (
+            "The first attachment must accept events for an open scope"
+        )
+    finally:
+        sdk.release()
+        host.shutdown()
+    assert [scope for scope, _ in sdk.calls] == ["train.active"], (
+        "The first W&B attachment must honor existing scope closures"
     )

@@ -54,7 +54,10 @@ from typing import (
 from typing_extensions import Self
 
 if TYPE_CHECKING:
-    from goggles._core.integrations.wandb import _WandBLifecycle
+    from goggles._core.integrations.wandb import (
+        _WandBLifecycle,
+        _WandBScopeClosures,
+    )
     from goggles._core.transport import Transport
 
 from . import filters
@@ -931,108 +934,92 @@ class EventBus:
         self.handlers: dict[str, Handler] = {}
         self.scopes: dict[str, set[str]] = defaultdict(set)
         self._lock = threading.RLock()
+        self._host_dispatch: Callable[[Callable[[], None]], None] | None = None
         self._wandb_lifecycle: _WandBLifecycle | None = None
+        self._wandb_closures: _WandBScopeClosures | None = None
 
-    def _enable_wandb_lifecycle(
+    def _set_host_dispatch(
         self, dispatch: Callable[[Callable[[], None]], None]
     ) -> None:
-        """Install shared W&B lifecycle state for a hosted bus.
+        """Supply the host drain scheduler for handler readiness callbacks.
 
         Args:
-            dispatch: Callback scheduler for the host drain thread.
+            dispatch: Enqueue a callback on the host drain thread.
         """
-        if _WandBLifecycleImpl is not None:
-            self._wandb_lifecycle = _WandBLifecycleImpl(dispatch)
+        self._host_dispatch = dispatch
 
     def _finish_scope(self, scope: str) -> None:
-        """Record exact-scope W&B closure and request run handoffs.
-
-        The drain thread records the closure even when no handler has opened a
-        run. The bus lock protects the handler snapshot and is released before
-        a handler flushes the run.
+        """Delegate ordered scope closure to hosted W&B.
 
         Args:
-            scope: Exact scope to close for the lifetime of the host.
+            scope: Exact W&B scope named by the producer.
         """
-        lifecycle = self._wandb_lifecycle
-        if lifecycle is None or scope in lifecycle.closed_scopes:
-            return
-        lifecycle.closed_scopes.add(scope)
-        with self._lock:
-            handlers = list(self.handlers.values())
-        for handler in handlers:
-            if WandBHandler is not None and isinstance(handler, WandBHandler):
-                handler._finish_scope(lifecycle, scope)
+        if self._wandb_lifecycle is not None:
+            self._wandb_lifecycle.finish_scope(scope)
+        elif (
+            self._host_dispatch is not None
+            and _WandBScopeClosuresImpl is not None
+        ):
+            if self._wandb_closures is None:
+                self._wandb_closures = _WandBScopeClosuresImpl()
+            self._wandb_closures.record(scope)
 
     def shutdown(self, timeout: float | None = None) -> None:
-        """Close attached handlers and retire pending W&B work.
+        """Close each registered handler and the hosted W&B integration.
 
-        Each handler closes in its own daemon thread. Hosted W&B close
-        threads can replay pending events and submit finalization. The host
-        also joins the lifecycle worker after joining the close threads.
+        Each close operation runs in its own daemon thread.
 
         Args:
-            timeout: Seconds to wait per close thread and for the W&B worker.
-                None waits indefinitely. On timeout a thread can continue
-                in the background.
+            timeout: Seconds to wait per close thread. None waits indefinitely.
+                A timed-out thread can continue in the background.
         """
         with self._lock:
-            handlers_to_close = list(self.handlers.values())
-            lifecycle = self._wandb_lifecycle
-            if lifecycle is not None:
-                handlers_to_close.extend(lifecycle.retired.copy())
+            closes = [
+                (handler.name, handler.close)
+                for handler in self.handlers.values()
+            ]
+            if self._wandb_lifecycle is not None:
+                closes.append(("wandb-lifecycle", self._wandb_lifecycle.close))
             self.handlers.clear()
             self.scopes.clear()
 
-        if lifecycle is not None:
-            lifecycle._begin_shutdown(
-                {
-                    handler
-                    for handler in handlers_to_close
-                    if WandBHandler is not None
-                    and isinstance(handler, WandBHandler)
-                    and handler._lifecycle is lifecycle
-                }
-            )
-
-        threads: list[tuple[threading.Thread, Handler]] = []
-        for handler in handlers_to_close:
+        threads: list[tuple[threading.Thread, str]] = []
+        for name, close in closes:
             t = threading.Thread(
                 target=self._close_handler_safely,
-                args=(handler,),
+                args=(name, close),
                 daemon=True,
-                name=f"goggles-close-{handler.name}",
+                name=f"goggles-close-{name}",
             )
             t.start()
-            threads.append((t, handler))
+            threads.append((t, name))
 
         log = logging.getLogger(__name__)
-        for t, handler in threads:
+        for t, name in threads:
             t.join(timeout=timeout)
             if t.is_alive():
                 log.warning(
                     "Handler '%s' did not confirm close within %.1fs; "
                     "abandoning (thread continues as daemon).",
-                    handler.name,
+                    name,
                     -1.0 if timeout is None else timeout,
                 )
             else:
-                log.debug("Handler '%s' close confirmed.", handler.name)
-        if lifecycle is not None:
-            lifecycle._join(timeout)
+                log.debug("Handler '%s' close confirmed.", name)
 
     @staticmethod
-    def _close_handler_safely(handler: Handler) -> None:
-        """Run ``handler.close()`` and log any exception it raises.
+    def _close_handler_safely(name: str, close: Callable[[], None]) -> None:
+        """Run a close operation and log any exception it raises.
 
         Args:
-            handler: Handler to close.
+            name: Name of the handler or integration.
+            close: Operation that releases its resources.
         """
         try:
-            handler.close()
+            close()
         except Exception:
             logging.getLogger(__name__).exception(
-                "Handler '%s' raised in close()", handler.name
+                "Handler '%s' raised in close()", name
             )
 
     def attach(self, handlers: list[dict], scopes: list[str]) -> None:
@@ -1055,13 +1042,7 @@ class EventBus:
             with self._lock:
                 registered = self.handlers.get(handler.name)
                 if registered is None:
-                    lifecycle = self._wandb_lifecycle
-                    if (
-                        lifecycle is not None
-                        and WandBHandler is not None
-                        and isinstance(handler, WandBHandler)
-                    ):
-                        handler._bind_lifecycle(lifecycle)
+                    self._attach_wandb(handler)
                     self.handlers[handler.name] = handler
                 for scope in scopes:
                     if scope not in self.scopes:
@@ -1073,6 +1054,25 @@ class EventBus:
                 handler.open()
             else:
                 _warn_handler_conflict(registered, handler_dict)
+
+    def _attach_wandb(self, handler: Handler) -> None:
+        """Register a hosted W&B handler, creating its integration lazily.
+
+        The caller holds the routing lock until handler registration completes.
+
+        Args:
+            handler: Reconstructed handler selected for registration.
+        """
+        dispatch = self._host_dispatch
+        if (
+            dispatch is not None
+            and WandBHandler is not None
+            and isinstance(handler, WandBHandler)
+        ):
+            self._wandb_lifecycle = handler._bind_lifecycle(
+                dispatch, self._wandb_lifecycle, self._wandb_closures
+            )
+            self._wandb_closures = None
 
     def detach(self, handler_name: str, scope: str) -> None:
         """Detach a handler from the given scope.
@@ -1088,8 +1088,7 @@ class EventBus:
           ValueError: If the handler was not attached under the requested scope.
 
         """
-        to_close: Handler | None = None
-        retiring = None
+        close: Callable[[], None] | None = None
         with self._lock:
             if (
                 scope not in self.scopes
@@ -1103,26 +1102,18 @@ class EventBus:
             if not self.scopes[scope]:
                 del self.scopes[scope]
             if not any(handler_name in self.scopes[s] for s in self.scopes):
-                to_close = self.handlers.pop(handler_name, None)
-            lifecycle = self._wandb_lifecycle
-            if (
-                lifecycle is not None
-                and WandBHandler is not None
-                and isinstance(to_close, WandBHandler)
-            ):
-                lifecycle.retired.add(to_close)
-                retiring = to_close
-        if retiring is not None and lifecycle is not None:
-            retiring._retire(lifecycle)
-            return
-        # Close outside the lock to avoid blocking emit/attach.
-        if to_close is not None:
-            try:
-                to_close.close()
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "Handler '%s' raised in close()", handler_name
-                )
+                handler = self.handlers.pop(handler_name, None)
+                if handler is not None:
+                    close = handler.close
+                lifecycle = self._wandb_lifecycle
+                if (
+                    lifecycle is not None
+                    and WandBHandler is not None
+                    and isinstance(handler, WandBHandler)
+                ):
+                    close = lifecycle.detach(handler)
+        if close is not None:
+            self._close_handler_safely(handler_name, close)
 
     def emit(self, event: dict | Event) -> None:
         """Emit an event to eligible handlers (errors isolated per handler).
@@ -1328,7 +1319,7 @@ def finish(timeout: float | None = None, *, wait_for_host: bool = True) -> None:
     Args:
         timeout: Optional bound in seconds applied to (a) draining queued
             events into handlers, (b) each handler's ``close()`` call, and
-            (c) waiting for the hosted W&B lifecycle worker.
+            (c) closing the hosted W&B integration.
             If ``None``, falls back to the ``GOGGLES_SHUTDOWN_TIMEOUT``
             env var; an unset env var or a non-positive value means no
             deadline.
@@ -1434,10 +1425,12 @@ CRITICAL = logging.CRITICAL
 
 try:
     from ._core.integrations.wandb import WandBHandler
-    from ._core.integrations.wandb import _WandBLifecycle as _WandBLifecycleImpl
+    from ._core.integrations.wandb import (
+        _WandBScopeClosures as _WandBScopeClosuresImpl,
+    )
 except Exception:
     WandBHandler = None
-    _WandBLifecycleImpl = None
+    _WandBScopeClosuresImpl = None
 
 __all__ = [
     "CRITICAL",
