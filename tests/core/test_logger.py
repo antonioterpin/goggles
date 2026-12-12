@@ -630,6 +630,7 @@ def test_caller_id_returns_sentinel_on_shallow_stack(
 def test_dictionary_batches_scalars_and_vectors(
     goggles_logger: CoreGogglesLogger, patch_bus: MagicMock, async_mode: bool
 ) -> None:
+    """Keep scalar and indexed vector data in a batch for each call."""
     logger = goggles_logger.bind(scope="run.train", source="sim")
     data = {
         "loss": np.float32(0.5),
@@ -664,6 +665,7 @@ def test_dictionary_batches_scalars_and_vectors(
 def test_dictionary_batches_scalars_alongside_media(
     goggles_logger: CoreGogglesLogger, patch_bus: MagicMock
 ) -> None:
+    """Batch scalars and preserve separate media and error events."""
     image = np.zeros((2, 2, 4), dtype=np.uint8)
     field = np.zeros((2, 2, 2))
     goggles_logger.dictionary(
@@ -710,6 +712,7 @@ def test_dictionary_batches_scalars_alongside_media(
 def test_dictionary_keeps_repeated_metrics_after_conversion_error(
     goggles_logger: CoreGogglesLogger, patch_bus: MagicMock
 ) -> None:
+    """Keep repeated measurements even when a later conversion fails."""
     with pytest.raises(ValueError, match="could not convert"):
         goggles_logger.dictionary(
             "stats",

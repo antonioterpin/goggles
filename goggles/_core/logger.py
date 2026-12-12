@@ -775,8 +775,8 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             * Each key in the `data` dictionary is appended to the base name
                 to form the full metric name (e.g., `name/key`).
             * Values in the dictionary are emitted according to their type:
-                - Scalars (int, float) share a metric event.
-                - 1D arrays are emitted as multiple metrics with indexed names
+                - Python and NumPy scalars share a metric event.
+                - 1D arrays join the scalar batch with indexed names
                     (e.g., `name/key_0`, `name/key_1`, ...).
                 - 2D arrays are emitted as images.
                 - 3D arrays are emitted as images if the last dimension has
@@ -786,7 +786,8 @@ class CoreGogglesLogger(GogglesLogger, CoreTextLogger):
             * Unsupported types are logged as errors.
 
         Handlers and JSONL storage receive one event per scalar batch.
-        With an automatic W&B step, a scalar batch advances the step once.
+        Repeated metric names start a new batch, preserving both values.
+        With an automatic W&B step, each scalar batch advances the step once.
 
         Args:
             name: Base name for the metrics.
