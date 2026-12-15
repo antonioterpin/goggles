@@ -253,8 +253,18 @@ class WandBHandler:
         reinit: Reinit = "create_new",
         wandb_init_kwargs: Mapping[str, Any] | None = None,
         name: str = "wandb",
+        *,
+        console_scopes: Sequence[str] = (),
+        system_metrics_scopes: Sequence[str] = (),
     ) -> None:
         """Initialize the W&B handler.
+
+        Console capture and system metrics are enabled only for exact scope
+        names listed in ``console_scopes`` and ``system_metrics_scopes``.
+        Console capture uses W&B's ``"auto"`` mode for listed scopes and
+        ``"off"`` otherwise. These options determine ``console`` and
+        ``x_disable_stats`` in ``wandb_init_kwargs["settings"]``; all other
+        W&B settings are forwarded unchanged.
 
         Args:
             project: W&B project name.
@@ -276,11 +286,16 @@ class WandBHandler:
             name: Stable handler identifier. The event bus keys handlers
                 by it, so give each concurrently attached W&B handler a
                 distinct name.
+            console_scopes: Exact scopes with W&B console capture enabled.
+                Defaults to no enabled scopes.
+            system_metrics_scopes: Exact scopes with W&B system metrics
+                enabled. Defaults to no enabled scopes.
 
         Raises:
             ValueError: If `reinit` is not a valid option, or if
                 `wandb_init_kwargs` contains invalid or handler-owned keys.
-            TypeError: If `tags` is a `str` or contains non-string items.
+            TypeError: If tags or monitoring scopes are supplied as a bare
+                string or contain non-string items.
         """
         self.name = name
         self._logger = logging.getLogger(self.name)
@@ -326,6 +341,20 @@ class WandBHandler:
         self._wandb_init_kwargs = self._validate_wandb_init_kwargs(
             wandb_init_kwargs
         )
+        for argument, scopes in (
+            ("console_scopes", console_scopes),
+            ("system_metrics_scopes", system_metrics_scopes),
+        ):
+            if isinstance(scopes, str):
+                raise TypeError(f"{argument} must be a sequence of strings.")
+            for item in scopes:
+                if not isinstance(item, str):
+                    raise TypeError(
+                        f"{argument} must contain only strings; "
+                        f"got {type(item).__name__}."
+                    )
+        self._console_scopes = tuple(console_scopes)
+        self._system_metrics_scopes = tuple(system_metrics_scopes)
         self._runs: dict[str, Run] = {}
         self._wandb_run: Run | None = None
         self._current_scope: str | None = None
@@ -751,7 +780,7 @@ class WandBHandler:
         self._current_scope = None
 
     def to_dict(self) -> dict:
-        """Serialize the handler for attachment.
+        """Serialize the handler and its monitoring scope lists for attachment.
 
         Returns:
             The dictionary representation of the handler.
@@ -768,6 +797,8 @@ class WandBHandler:
                 "group": self._group,
                 "tags": list(self._tags) if self._tags is not None else None,
                 "wandb_init_kwargs": self._wandb_init_kwargs,
+                "console_scopes": list(self._console_scopes),
+                "system_metrics_scopes": list(self._system_metrics_scopes),
             },
         }
 
@@ -776,7 +807,8 @@ class WandBHandler:
         """De-serialize the handler from its dictionary representation.
 
         Payloads serialized before the handler carried a name rebuild
-        with the class default.
+        with the class default. Missing monitoring scope lists disable
+        console capture and system metrics for every scope.
 
         Args:
             serialized: The dictionary representation of the handler.
@@ -795,6 +827,8 @@ class WandBHandler:
             group=data.get("group"),
             tags=data.get("tags"),
             wandb_init_kwargs=data.get("wandb_init_kwargs"),
+            console_scopes=data.get("console_scopes", ()),
+            system_metrics_scopes=data.get("system_metrics_scopes", ()),
         )
 
     def _stage(
@@ -850,7 +884,7 @@ class WandBHandler:
         pending["step"] = None
 
     def _get_or_create_run(self, scope: str, extra_config: dict) -> Run:
-        """Get or create a W&B run for the given scope.
+        """Get or create a W&B run with the scope's monitoring settings.
 
         Args:
             scope: The scope for which to get or create the W&B run.
@@ -868,6 +902,17 @@ class WandBHandler:
             if scope == self.GLOBAL_SCOPE and self._base_run_name
             else f"{self._base_run_name or 'run'}-{scope}"
         )
+        init_kwargs = self._wandb_init_kwargs.copy()
+        settings = init_kwargs.pop("settings", None)
+        monitoring = {
+            "console": "auto" if scope in self._console_scopes else "off",
+            "x_disable_stats": scope not in self._system_metrics_scopes,
+        }
+        if isinstance(settings, wandb.Settings):
+            settings = settings.model_copy(update=monitoring)
+        else:
+            settings = {**(settings or {}), **monitoring}
+
         run = wandb.init(
             project=self._project,
             entity=self._entity,
@@ -876,7 +921,8 @@ class WandBHandler:
             group=self._group,
             tags=list(self._tags) if self._tags is not None else None,
             reinit=self._reinit,
-            **self._wandb_init_kwargs,
+            settings=settings,
+            **init_kwargs,
         )
         self._runs[scope] = run
         return run

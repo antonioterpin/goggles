@@ -3,8 +3,15 @@ import importlib
 import inspect
 import logging
 import os
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -17,6 +24,7 @@ from wandb.sdk.internal.datastore import DataStore
 import goggles as gg
 import goggles._core.integrations.wandb as wandb_module
 from goggles._core.integrations.wandb import WandBHandler
+from goggles._core.transport import LocalTransport
 
 
 def _moviepy_video_importable() -> bool:
@@ -59,8 +67,17 @@ def _capture_logger_messages(
 
 
 @pytest.fixture
-def mock_wandb(monkeypatch):
+def mock_wandb(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Patch the SDK while retaining real settings objects and init validation.
+
+    Args:
+        monkeypatch: Fixture that restores the SDK after the test.
+
+    Returns:
+        Mock SDK that records run creation and logging calls.
+    """
     mock = MagicMock()
+    mock.Settings = _real_wandb.Settings
     mock.init.__signature__ = inspect.signature(_real_wandb.init)
     monkeypatch.setattr(wandb_module, "wandb", mock)
     return mock
@@ -131,7 +148,8 @@ def test_handle_unsupported_kind_warns(mock_wandb):
     )
 
 
-def test_get_or_create_run_creates_new(mock_wandb):
+def test_get_or_create_run_creates_new(mock_wandb: MagicMock) -> None:
+    """Create and cache a scoped run with monitoring disabled by default."""
     h = WandBHandler(project="proj", entity="ent", run_name="base")
     run = h._get_or_create_run("scope1", extra_config={})
     mock_wandb.init.assert_called_once_with(
@@ -142,6 +160,7 @@ def test_get_or_create_run_creates_new(mock_wandb):
         group=None,
         tags=None,
         reinit="create_new",
+        settings={"console": "off", "x_disable_stats": True},
     )
     assert h._runs["scope1"] == run, (
         "Run should be cached under the given scope"
@@ -223,8 +242,18 @@ def test_tags_must_be_sequence_of_strings(mock_wandb):
         WandBHandler(project="proj", tags=[1, 2])  # pyright: ignore[reportArgumentType]
 
 
-def test_wandb_init_kwargs_forwarded_on_first_event(mock_wandb):
-    init_kwargs = {"save_code": True, "settings": {"code_dir": "."}}
+def test_wandb_init_kwargs_forwarded_on_first_event(
+    mock_wandb: MagicMock,
+) -> None:
+    """Forward SDK options and apply monitoring defaults on the first event."""
+    init_kwargs = {
+        "save_code": True,
+        "settings": {
+            "code_dir": ".",
+            "console": "wrap",
+            "x_disable_stats": False,
+        },
+    }
     h = WandBHandler(
         project="proj",
         entity="ent",
@@ -244,7 +273,7 @@ def test_wandb_init_kwargs_forwarded_on_first_event(mock_wandb):
         tags=None,
         reinit="create_new",
         save_code=True,
-        settings={"code_dir": "."},
+        settings={"code_dir": ".", "console": "off", "x_disable_stats": True},
     )
 
 
@@ -260,15 +289,22 @@ def test_wandb_init_kwargs_reserved_key_raises(mock_wandb):
         WandBHandler(wandb_init_kwargs={"tags": ["x"]})
 
 
-def test_wandb_init_kwargs_roundtrip_serialization(mock_wandb):
+def test_wandb_init_kwargs_roundtrip_serialization(
+    mock_wandb: MagicMock,
+) -> None:
+    """Preserve SDK options across serialization and lazy initialization."""
     init_kwargs = {"save_code": True, "settings": {"code_dir": "."}}
     h = WandBHandler(project="proj", wandb_init_kwargs=init_kwargs)
 
     serialized = h.to_dict()
     rebuilt = WandBHandler.from_dict(serialized)
 
-    assert serialized["data"]["wandb_init_kwargs"] == init_kwargs
-    assert rebuilt.to_dict()["data"]["wandb_init_kwargs"] == init_kwargs
+    assert serialized["data"]["wandb_init_kwargs"] == init_kwargs, (
+        "Serialization should retain the handler's SDK options"
+    )
+    assert rebuilt.to_dict()["data"]["wandb_init_kwargs"] == init_kwargs, (
+        "A reconstructed handler should retain the serialized SDK options"
+    )
 
     event = make_event(payload={"loss": 1.0})
     rebuilt.handle(event)
@@ -282,8 +318,147 @@ def test_wandb_init_kwargs_roundtrip_serialization(mock_wandb):
         tags=None,
         reinit="create_new",
         save_code=True,
-        settings={"code_dir": "."},
+        settings={"code_dir": ".", "console": "off", "x_disable_stats": True},
     )
+
+
+def test_scope_monitoring_settings_cross_process(mock_wandb: MagicMock) -> None:
+    """Apply serialized monitoring opt-ins to exact scopes on the host."""
+    socket_dir = tempfile.gettempdir() if os.name == "nt" else "/tmp"
+    socket_path = os.path.join(
+        socket_dir, f"gg-wandb-{uuid.uuid4().hex[:8]}.sock"
+    )
+    host = LocalTransport(socket_path=socket_path)
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import goggles as gg
+from goggles._core.integrations.wandb import WandBHandler
+
+gg.attach(
+    WandBHandler(
+        console_scopes=["flowgames.environment_summary", "flowgames.console"],
+        system_metrics_scopes=[
+            "flowgames.environment_summary", "flowgames.system"
+        ],
+    ),
+    scopes=["flowgames"],
+)
+for scope in ("", ".console", ".system", ".environment_summary",
+              ".environment_summary.child"):
+    gg.get_logger(scope="flowgames" + scope, with_metrics=True).scalar(
+        "loss", 0.5, async_mode=False
+    )
+gg.finish()
+""",
+            ],
+            env={
+                **os.environ,
+                "GOGGLES_SOCKET": socket_path,
+            },
+            check=True,
+            timeout=30,
+        )
+        deadline = time.monotonic() + 5
+        while mock_wandb.init.call_count < 5 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        host.shutdown()
+        Path(socket_path + ".lock").unlink(missing_ok=True)
+
+    assert mock_wandb.init.call_count == 5, (
+        "Each scope should initialize exactly one W&B run"
+    )
+    settings_by_scope = {
+        call.kwargs["config"]["scope"]: call.kwargs["settings"]
+        for call in mock_wandb.init.call_args_list
+    }
+    assert settings_by_scope == {
+        "flowgames": {"console": "off", "x_disable_stats": True},
+        "flowgames.console": {"console": "auto", "x_disable_stats": True},
+        "flowgames.system": {"console": "off", "x_disable_stats": False},
+        "flowgames.environment_summary": {
+            "console": "auto",
+            "x_disable_stats": False,
+        },
+        "flowgames.environment_summary.child": {
+            "console": "off",
+            "x_disable_stats": True,
+        },
+    }, "Host should apply both serialized allowlists using exact scope names"
+    assert [
+        call.args for call in mock_wandb.init.return_value.log.call_args_list
+    ] == [({"loss": 0.5},)] * 5, (
+        "All five measurements should arrive without monitoring metadata"
+    )
+
+
+def test_scope_monitoring_preserves_other_settings(
+    mock_wandb: MagicMock,
+) -> None:
+    """Apply opt-ins without changing unrelated settings or the input object."""
+    settings = _real_wandb.Settings(
+        code_dir=".", console="off", x_disable_stats=True
+    )
+    handler = WandBHandler(
+        wandb_init_kwargs={"settings": settings},
+        console_scopes=("summary",),
+        system_metrics_scopes=("summary",),
+    )
+
+    handler.handle(make_event(scope="summary", payload={"loss": 0.5}))
+
+    applied = mock_wandb.init.call_args.kwargs["settings"]
+    assert applied.code_dir == ".", "Run creation should preserve code_dir"
+    assert applied.console == "auto", "An enabled scope should override console"
+    assert applied.x_disable_stats is False, (
+        "An enabled scope should override disabled system metrics"
+    )
+    assert settings.console == "off", (
+        "The input console setting should be intact"
+    )
+    assert settings.x_disable_stats is True, (
+        "The input system monitoring setting should be intact"
+    )
+
+
+def test_legacy_handler_spec_defaults_to_no_monitoring(
+    mock_wandb: MagicMock,
+) -> None:
+    """Disable monitoring when a serialized handler omits the scope lists."""
+    handler = WandBHandler.from_dict({"data": {"project": "proj"}})
+
+    handler.handle(make_event(payload={"loss": 0.5}))
+
+    assert mock_wandb.init.call_args.kwargs["settings"] == {
+        "console": "off",
+        "x_disable_stats": True,
+    }, "Legacy handler specs should disable both monitoring options"
+
+
+@pytest.mark.parametrize(
+    "argument", ["console_scopes", "system_metrics_scopes"]
+)
+@pytest.mark.parametrize(
+    ("scopes", "message"),
+    [
+        ("summary", "must be a sequence of strings"),
+        (["summary", 42], "must contain only strings"),
+    ],
+)
+def test_monitoring_scopes_must_be_sequences_of_strings(
+    argument: str, scopes: Sequence[object], message: str
+) -> None:
+    """Reject bare strings and non-string entries in either scope list."""
+    invalid_scopes = cast(Sequence[str], scopes)
+    with pytest.raises(TypeError, match=f"{argument} {message}"):
+        if argument == "console_scopes":
+            WandBHandler(console_scopes=invalid_scopes)
+        else:
+            WandBHandler(system_metrics_scopes=invalid_scopes)
 
 
 def test_default_handler_name(mock_wandb):
