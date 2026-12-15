@@ -15,6 +15,13 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   asynchronously without reusing or closing another scope's run.
   To migrate, remove the `reinit` argument from `WandBHandler(...)` calls.
 
+### Added
+
+- `LocalStorageHandler.read_events()` and `read_artifact()` read existing
+  local recordings and resolve named artifacts. (#256)
+- `gg.save_arrays()` and `gg.load_arrays()` round-trip named numerical arrays
+  in compressed NumPy archives. (#257)
+
 ## [0.3.7] - 2026-10-28
 
 ### Fixed

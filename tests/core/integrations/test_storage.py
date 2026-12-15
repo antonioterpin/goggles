@@ -1,11 +1,16 @@
+"""Verify local event persistence and numerical array archives."""
+
 import json
 import logging
 import os
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 import pytest
 
+import goggles as gg
 from goggles._core.integrations.storage import LocalStorageHandler
 
 
@@ -383,3 +388,222 @@ def test_handle_records_events_without_step(tmp_handler):
         f"step=None events must always be recorded; "
         f"expected 2 lines, got {len(lines)}: {lines}"
     )
+
+
+def test_read_events_preserves_delivery_order_and_metadata(
+    tmp_path: Path,
+) -> None:
+    """Preserve event fields and delivery order across scopes."""
+    writer = gg.LocalStorageHandler(tmp_path)
+    events = [
+        gg.Event("metric", "train", {"loss": 0.5}, "train.py", 10, step=3),
+        gg.Event(
+            "log",
+            "eval",
+            "done",
+            "eval.py",
+            20,
+            level=20,
+            step=1,
+            time=1.5,
+            extra={"name": "status"},
+        ),
+    ]
+    writer.open()
+    try:
+        for event in events:
+            writer.handle(event)
+    finally:
+        writer.close()
+
+    assert gg.LocalStorageHandler(tmp_path).read_events() == events, (
+        "Reading a recording should preserve delivery order and Event fields"
+    )
+
+
+def test_read_events_missing_log_is_read_only(tmp_path: Path) -> None:
+    """Return an empty list without creating a recording directory."""
+    root = tmp_path / "missing"
+    assert gg.LocalStorageHandler(root).read_events() == [], (
+        "A missing event log should return an empty list"
+    )
+    assert not root.exists(), "Reading should leave a missing directory absent"
+
+
+def test_read_events_surfaces_malformed_record(tmp_path: Path) -> None:
+    """Surface invalid JSON in a recording."""
+    (tmp_path / "log.jsonl").write_text("{\n", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        gg.LocalStorageHandler(tmp_path).read_events()
+
+
+@pytest.mark.parametrize(
+    ("format_", "data"),
+    [
+        ("json", {"score": 0.5}),
+        ("yaml", {"score": 0.5}),
+        ("txt", "saved\n"),
+        ("csv", "label,score\ntrial,0.5\n"),
+    ],
+)
+def test_read_artifact_uses_latest_matching_event(
+    tmp_path: Path, format_: str, data: dict[str, float] | str
+) -> None:
+    """Decode the last matching artifact across supported formats."""
+    writer = gg.LocalStorageHandler(tmp_path)
+    writer.open()
+    try:
+        writer.handle(
+            gg.Event(
+                "artifact",
+                "train",
+                "older",
+                "run.py",
+                1,
+                step=5,
+                extra={"name": "summary", "format": "txt"},
+            )
+        )
+        writer.handle(
+            gg.Event(
+                "artifact",
+                "eval",
+                data,
+                "run.py",
+                2,
+                step=2,
+                extra={"name": "summary", "format": format_},
+            )
+        )
+        writer.handle(
+            gg.Event(
+                "log",
+                "eval",
+                "later",
+                "run.py",
+                3,
+                extra={"name": "summary"},
+            )
+        )
+    finally:
+        writer.close()
+
+    reader = gg.LocalStorageHandler(tmp_path)
+    assert reader.read_artifact("summary") == data, (
+        "Lookup should decode the last matching artifact in delivery order"
+    )
+    with pytest.raises(FileNotFoundError, match="No recorded artifact 'sum'"):
+        reader.read_artifact("sum")
+
+
+@pytest.mark.parametrize(
+    ("payload", "error", "message"),
+    [
+        ("artifacts/missing.txt", FileNotFoundError, r"missing\.txt"),
+        ("../outside.txt", ValueError, "Artifact path is outside"),
+    ],
+)
+def test_read_artifact_rejects_unavailable_payload(
+    tmp_path: Path, payload: str, error: type[Exception], message: str
+) -> None:
+    """Reject missing payloads and paths outside the recording."""
+    event = gg.Event(
+        "artifact", "global", payload, "run.py", 1, extra={"name": "summary"}
+    )
+    (tmp_path / "log.jsonl").write_text(
+        json.dumps(event.to_dict()) + "\n", encoding="utf-8"
+    )
+    reader = gg.LocalStorageHandler(tmp_path)
+
+    with pytest.raises(error, match=message):
+        reader.read_artifact("summary")
+
+
+def test_array_archive_round_trip(tmp_path: Path) -> None:
+    """Preserve array metadata and values in a NumPy-readable archive."""
+    path = tmp_path / "trajectory.archive"
+    arrays = {
+        "profile": np.arange(12, dtype=">f4").reshape(3, 4)[:, ::2],
+        "rms": np.array(np.nan, dtype=np.float32),
+        "empty": np.empty((0, 2), dtype=np.int16),
+        "valid": np.array([True, False]),
+        "速度": np.array([1 + 2j], dtype=np.complex64),
+    }
+    gg.save_arrays(str(path), arrays)
+    restored = gg.load_arrays(path)
+
+    assert restored.keys() == arrays.keys(), (
+        "NPZ should preserve all array names"
+    )
+    with ZipFile(path) as zip_file:
+        for name, expected in arrays.items():
+            assert (
+                zip_file.getinfo(f"{name}.npy").compress_type == ZIP_DEFLATED
+            ), f"NPZ member {name!r} should be compressed"
+            assert restored[name].dtype == expected.dtype, (
+                f"NPZ member {name!r} should retain its dtype"
+            )
+            assert restored[name].shape == expected.shape, (
+                f"NPZ member {name!r} should retain its shape"
+            )
+            np.testing.assert_array_equal(
+                restored[name], expected, err_msg=f"Changed values for {name!r}"
+            )
+
+
+def test_load_arrays_reads_existing_numpy_archive(tmp_path: Path) -> None:
+    """Read a trajectory archive produced directly by NumPy."""
+    path = tmp_path / "trajectory.npz"
+    choices = np.array([2, 1, 0], dtype=np.int32)
+    np.savez_compressed(path, choice=choices)
+
+    restored = gg.load_arrays(str(path))
+    np.testing.assert_array_equal(
+        restored["choice"],
+        choices,
+        err_msg="Legacy choices should be preserved",
+    )
+
+
+def test_save_arrays_failure_preserves_existing_archive(tmp_path: Path) -> None:
+    """Preserve the destination and clean up after a failed write."""
+    path = tmp_path / "trajectory.npz"
+    gg.save_arrays(path, {"choice": np.array([1])})
+    original = path.read_bytes()
+
+    with (
+        patch.object(Path, "replace", side_effect=OSError("replace failed")),
+        pytest.raises(OSError, match="replace failed"),
+    ):
+        gg.save_arrays(path, {"choice": np.array([2])})
+
+    assert path.read_bytes() == original, (
+        "A failed write should keep the old archive"
+    )
+    assert list(tmp_path.iterdir()) == [path], (
+        "A failed write should clean up its temporary file"
+    )
+    gg.save_arrays(path, {"choice": np.array([3])})
+    np.testing.assert_array_equal(
+        gg.load_arrays(path)["choice"],
+        [3],
+        err_msg="A retry should replace the archive",
+    )
+
+
+def test_load_arrays_rejects_pickled_objects(tmp_path: Path) -> None:
+    """Reject archives containing object arrays."""
+    path = tmp_path / "objects.npz"
+    np.savez_compressed(path, invalid=np.array([{}], dtype=object))
+
+    with pytest.raises(ValueError, match="allow_pickle=False"):
+        gg.load_arrays(path)
+
+
+def test_save_arrays_rejects_object_arrays(tmp_path: Path) -> None:
+    """Reject objects before NumPy can serialize them with pickle."""
+    path = tmp_path / "objects.npz"
+    with pytest.raises(ValueError, match="numeric array for 'invalid'"):
+        gg.save_arrays(path, {"invalid": np.array([{}], dtype=object)})
+
+    assert not path.exists(), "A rejected object array should leave no archive"

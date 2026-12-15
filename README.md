@@ -263,6 +263,41 @@ uv run examples/104_filters.py
 uv run examples/105_benchmark.py
 ```
 
+## Read local recordings and save array archives
+
+Use the recording directory passed to `LocalStorageHandler` when logging.
+Reading requires no handler attachment or open call.
+
+```python
+from pathlib import Path
+
+import goggles as gg
+import numpy as np
+
+run_dir = Path("recordings/run-01")
+recording = gg.LocalStorageHandler(run_dir)
+events = recording.read_events()
+summary = recording.read_artifact("summary")
+
+archive = run_dir / "trajectory.npz"
+gg.save_arrays(archive, {"rms": np.array([0.3, 0.2], dtype=np.float32)})
+rms = gg.load_arrays(archive)["rms"]
+```
+
+`read_events()` returns `Event` objects in delivery order, with file
+references for persisted media, and returns an empty list for a missing log.
+`read_artifact(name)` loads the last matching artifact. JSON and YAML are
+decoded, TXT and CSV return text, and missing artifacts raise
+`FileNotFoundError`.
+
+`save_arrays()` atomically replaces the specified file with a compressed
+NumPy NPZ archive. The parent directory must exist. The helpers preserve
+array names, shapes, dtypes and values for boolean, integer, floating-point
+and complex arrays. Use names without path separators, null characters, or a
+`.npy` suffix, and avoid NumPy's reserved names `file` and `allow_pickle`.
+`load_arrays()` returns a dictionary of arrays and reads existing numerical
+NPZ archives without enabling pickle.
+
 ## 🧠 For Goggles power user
 
 This section includes some cool functionalities of `goggles`. Enjoy!
