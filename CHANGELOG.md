@@ -7,20 +7,49 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
 ### Breaking changes
 
 - Removed the `reinit` argument from `WandBHandler` and its serialized
-  configuration. Goggles always uses `wandb.init(reinit="create_new")`.
-  Independent run ownership lets a scope initialize or finish
-  asynchronously without reusing or closing another scope's run.
-  To migrate, remove the `reinit` argument from `WandBHandler(...)` calls.
+  configuration. Each scope owns an independent W&B run initialized with
+  `reinit="create_new"`. To migrate, remove the `reinit` argument from
+  `WandBHandler(...)` calls. (#267)
+- W&B console capture and system metrics are disabled by default. Enable
+  them independently with `console_scopes` and `system_metrics_scopes`,
+  using exact scope names. These options determine W&B's `console` and
+  `x_disable_stats` settings. (#265)
 
 ### Added
 
+- `PrettyConfig.to_json(allow_nan=False)` supports strict JSON, rejecting
+  NaN and infinities before opening the destination file. (#264)
+- `gg.finish_scope(scope)` asynchronously closes one exact scope's W&B run
+  after its queued events. Other scopes and handlers remain active. (#267)
 - `LocalStorageHandler.read_events()` and `read_artifact()` read existing
-  local recordings and resolve named artifacts. (#256)
+  local recordings and resolve named artifacts. (#268)
 - `gg.save_arrays()` and `gg.load_arrays()` round-trip named numerical arrays
-  in compressed NumPy archives. (#257)
+  in compressed NumPy archives, with atomic writes and pickle-free reads.
+  (#268)
+
+### Changed
+
+- Dictionary logging batches scalar metrics and vector elements, reducing
+  transport frames and handler calls. Repeated metric names flush the batch.
+  Media and errors are emitted as encountered and may precede earlier
+  buffered scalars; W&B automatic steps advance once per metric batch. (#266)
+- W&B initialization and finalization run on a shared background worker.
+  Events buffered during initialization replay in order. Detaching a
+  handler's last route waits for its pending events and finalization. (#267)
+- `GOGGLES_MAX_PENDING_EVENTS` also limits the host-wide W&B initialization
+  buffer. Zero leaves it unlimited; at capacity, incoming events requiring
+  buffering are dropped with cumulative warnings. (#267)
+
+### Fixed
+
+- Synchronous host logging dispatches inline on the caller's thread.
+  Synchronous socket clients wait for host decoding and queue admission.
+  (#267)
 
 ## [0.3.7] - 2026-10-28
 
@@ -279,7 +308,8 @@ the old behavior.
 - **Filters**: initialize ring-buffer index in `__init__`. (#144)
 - **Typing**: covariant `Metrics` type. (#135)
 
-[Unreleased]: https://github.com/antonioterpin/goggles/compare/v0.3.7...HEAD
+[Unreleased]: https://github.com/antonioterpin/goggles/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/antonioterpin/goggles/compare/v0.3.7...v0.4.0
 [0.3.7]: https://github.com/antonioterpin/goggles/compare/v0.3.6...v0.3.7
 [0.2.1]: https://github.com/antonioterpin/goggles/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/antonioterpin/goggles/compare/v0.1.9...v0.2.0
