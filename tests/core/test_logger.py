@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import goggles._core.logger as logger_mod
+from goggles import Event
 from goggles._core.logger import CoreGogglesLogger, CoreTextLogger
 
 
@@ -623,3 +624,105 @@ def test_caller_id_returns_sentinel_on_shallow_stack(
         lambda: SimpleNamespace(f_back=None),
     )
     assert logger_mod._caller_id() == logger_mod._UNKNOWN_CALLER
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_dictionary_batches_scalars_and_vectors(
+    goggles_logger: CoreGogglesLogger, patch_bus: MagicMock, async_mode: bool
+) -> None:
+    """Keep scalar and indexed vector data in a batch for each call."""
+    logger = goggles_logger.bind(scope="run.train", source="sim")
+    data = {
+        "loss": np.float32(0.5),
+        "/reward": 3,
+        "vector": np.array([1, 2]),
+        "singleton": np.array([[4]]),
+    }
+    for step in (3, 3, 4):
+        logger.dictionary("stats", data, step, time=1.25, async_mode=async_mode)
+
+    emit = patch_bus.emit if async_mode else patch_bus.emit_sync
+    events: list[Event] = [call.args[0] for call in emit.call_args_list]
+    assert [event.step for event in events] == [3, 3, 4], (
+        "Each dictionary call must dispatch one batch at its supplied step"
+    )
+    for event in events:
+        assert (event.kind, event.scope, event.time, event.extra) == (
+            "metric",
+            "run.train",
+            1.25,
+            {"source": "sim"},
+        ), "The batch must retain the scope, timestamp, and bound metadata"
+        assert event.payload == {
+            "stats/loss": 0.5,
+            "stats/reward": 3.0,
+            "stats/vector_0": 1.0,
+            "stats/vector_1": 2.0,
+            "stats/singleton": 4.0,
+        }, "The batch must retain scalar values and indexed vector names"
+
+
+def test_dictionary_batches_scalars_alongside_media(
+    goggles_logger: CoreGogglesLogger, patch_bus: MagicMock
+) -> None:
+    """Batch scalars and preserve separate media and error events."""
+    image = np.zeros((2, 2, 4), dtype=np.uint8)
+    field = np.zeros((2, 2, 2))
+    goggles_logger.dictionary(
+        "stats",
+        {"a": 1, "image": image, "field": field, "bad": object(), "b": 2},
+        7,
+        async_mode=False,
+        format="png",
+    )
+    events: list[Event] = [
+        call.args[0] for call in patch_bus.emit_sync.call_args_list
+    ]
+    by_kind = {event.kind: event for event in events}
+    assert len(events) == 4 and by_kind.keys() == {
+        "metric",
+        "image",
+        "vector_field",
+        "log",
+    }, "Mixed input must emit one scalar batch, two media events, and one error"
+    assert by_kind["metric"].payload == {"stats/a": 1.0, "stats/b": 2.0}, (
+        "Scalars separated by media must share a metric event"
+    )
+    assert by_kind["image"].extra == {"name": "stats/image", "format": "png"}, (
+        "Image dispatch must preserve its qualified name and format"
+    )
+    assert (by_kind["vector_field"].extra or {}).get("name") == "stats/field", (
+        "Vector field dispatch must preserve its qualified name"
+    )
+    np.testing.assert_array_equal(
+        by_kind["image"].payload,
+        image,
+        err_msg="Image pixels must be preserved",
+    )
+    np.testing.assert_array_equal(
+        by_kind["vector_field"].payload,
+        field,
+        err_msg="Vector field values must be preserved",
+    )
+    assert "topic=bad" in by_kind["log"].payload, (
+        "The error must identify the unsupported key"
+    )
+
+
+def test_dictionary_keeps_repeated_metrics_after_conversion_error(
+    goggles_logger: CoreGogglesLogger, patch_bus: MagicMock
+) -> None:
+    """Keep repeated measurements even when a later conversion fails."""
+    with pytest.raises(ValueError, match="could not convert"):
+        goggles_logger.dictionary(
+            "stats",
+            {"vector": np.array([1, 2]), "vector_0": 3, "bad": np.array(["x"])},
+            7,
+            async_mode=False,
+        )
+    assert [
+        call.args[0].payload for call in patch_bus.emit_sync.call_args_list
+    ] == [
+        {"stats/vector_0": 1.0, "stats/vector_1": 2.0},
+        {"stats/vector_0": 3.0},
+    ], "Both values for a repeated metric must survive a later conversion error"
