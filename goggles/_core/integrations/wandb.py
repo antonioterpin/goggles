@@ -259,10 +259,12 @@ class WandBHandler:
     ) -> None:
         """Initialize the W&B handler.
 
-        Exact scope membership takes precedence over the `console` and
-        `x_disable_stats` values in `wandb_init_kwargs["settings"]`. Console
-        capture uses W&B's `"auto"` mode for listed scopes and `"off"` for
-        other scopes. Other W&B settings are preserved.
+        Console capture and system metrics are enabled only for exact scope
+        names listed in ``console_scopes`` and ``system_metrics_scopes``.
+        Console capture uses W&B's ``"auto"`` mode for listed scopes and
+        ``"off"`` otherwise. These options determine ``console`` and
+        ``x_disable_stats`` in ``wandb_init_kwargs["settings"]``; all other
+        W&B settings are forwarded unchanged.
 
         Args:
             project: W&B project name.
