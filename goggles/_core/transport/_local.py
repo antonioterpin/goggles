@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from multiprocessing import shared_memory
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +45,7 @@ from ._frames import (
     _MSG_ATTACH,
     _MSG_BYE,
     _MSG_DETACH,
+    _MSG_FINISH_SCOPE,
     _MSG_LARGE,
     _MSG_SMALL,
     _default_shm_threshold,
@@ -396,6 +398,9 @@ class LocalTransport:
         except Exception:
             _log.exception("Orphan-shm sweep raised; continuing")
 
+        self._bus._set_host_dispatch(
+            self._schedule_host_callback, self._max_pending_events
+        )
         self._drain_thread = threading.Thread(
             target=self._drain_loop,
             daemon=True,
@@ -600,12 +605,41 @@ class LocalTransport:
             # thread closes the handler while events sent before it are
             # still queued, silently dropping them once dispatched.
             self._drain_queue.put(_DetachControl(handler_name, scope))
+        elif kind == _MSG_FINISH_SCOPE:
+            try:
+                scope = pickle.loads(body)
+            except Exception:
+                _log.exception("Failed to unpack FINISH_SCOPE frame")
+                return
+            self._drain_queue.put(partial(self._finish_scope_on_host, scope))
         elif kind == _MSG_BYE:
             # Client announced graceful disconnect; reader will hit EOF
             # after all queued frames have been consumed.
             return
         else:
             _log.warning("Unknown frame kind %d", kind)
+
+    def _schedule_host_callback(self, callback: Callable[[], None]) -> None:
+        """Queue a handler callback while the host accepts work.
+
+        The state lock orders admission against shutdown. Handler close threads
+        can claim init results directly once readiness callbacks are declined.
+
+        Args:
+            callback: Operation for the host drain thread.
+        """
+        with self._state_lock:
+            if self._running:
+                self._drain_queue.put(callback)
+
+    def _finish_scope_on_host(self, scope: str) -> None:
+        """Apply an ordered closure while the host is draining normally.
+
+        Args:
+            scope: Exact W&B scope to close.
+        """
+        if not self._drain_aborted.is_set():
+            self._bus._finish_scope(scope)
 
     def _drain_loop(self) -> None:
         """Drain queued events and control ops in arrival order."""
@@ -614,6 +648,12 @@ class LocalTransport:
             if item is _SENTINEL:
                 return
             try:
+                if callable(item):
+                    try:
+                        item()
+                    except Exception:
+                        _log.exception("Host dispatch callback raised")
+                    continue
                 if self._drain_aborted.is_set():
                     # Bounded shutdown timed out: discard the remaining queue
                     # rather than dispatching it concurrently with close().
@@ -929,6 +969,24 @@ class LocalTransport:
         body = pickle.dumps((handler_name, scope), protocol=5)
         self._submit_client_frame(
             _SendItem(frame=self._frame(_MSG_DETACH, body)), control=True
+        )
+
+    def finish_scope(self, scope: str) -> None:
+        """Queue closure of a W&B scope in producer order.
+
+        Args:
+            scope: Exact scope to close.
+        """
+        if self._is_host:
+            with self._state_lock:
+                if self._running:
+                    self._drain_queue.put(
+                        partial(self._finish_scope_on_host, scope)
+                    )
+            return
+        body = pickle.dumps(scope, protocol=5)
+        self._submit_client_frame(
+            _SendItem(frame=self._frame(_MSG_FINISH_SCOPE, body)), control=True
         )
 
     def shutdown(self, timeout: float | None = None) -> None:

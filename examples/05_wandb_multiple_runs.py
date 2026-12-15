@@ -59,7 +59,6 @@ for i in range(num_training_runs):
     # For each training run, we create a handler
     handler = WandBHandler(
         project="goggles_wandb",
-        reinit="create_new",
         group=f"training.{i}",
         config={"experiment": "my-experiment"},
     )
